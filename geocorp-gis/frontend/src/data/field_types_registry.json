@@ -1,0 +1,918 @@
+{
+  "version": "3.2",
+  "total_types": 60,
+  "categories": [
+    {
+      "key": "text",
+      "label": "Text",
+      "count": 11
+    },
+    {
+      "key": "numeric",
+      "label": "Numeric",
+      "count": 6
+    },
+    {
+      "key": "date_time",
+      "label": "Date & Time",
+      "count": 3
+    },
+    {
+      "key": "selection",
+      "label": "Selection",
+      "count": 5
+    },
+    {
+      "key": "classification",
+      "label": "Classification",
+      "count": 4
+    },
+    {
+      "key": "geographic",
+      "label": "Geographic",
+      "count": 6
+    },
+    {
+      "key": "media_attachments",
+      "label": "Media & Attachments",
+      "count": 4
+    },
+    {
+      "key": "advanced",
+      "label": "Advanced",
+      "count": 3
+    },
+    {
+      "key": "additional",
+      "label": "Additional",
+      "count": 18
+    }
+  ],
+  "field_types": [
+    {
+      "number": 1,
+      "type_key": "short_text",
+      "label": "Short Text",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "minLength": 0,
+        "maxLength": 255,
+        "pattern": null,
+        "trim": true
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 2,
+      "type_key": "long_text",
+      "label": "Long Text",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "maxLength": 10000,
+        "rows": 4
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 3,
+      "type_key": "email",
+      "label": "Email",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "format": "email",
+        "lowercase": true
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 4,
+      "type_key": "phone_number",
+      "label": "Phone Number",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "format": "phone",
+        "defaultCountry": null
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 5,
+      "type_key": "url",
+      "label": "URL",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "format": "uri",
+        "allowedSchemes": [
+          "http",
+          "https"
+        ]
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 6,
+      "type_key": "name",
+      "label": "Name",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "minLength": 1,
+        "maxLength": 255,
+        "indexed": true
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 7,
+      "type_key": "username",
+      "label": "Username",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "minLength": 3,
+        "maxLength": 64,
+        "pattern": "^[a-zA-Z0-9_.-]+$"
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 8,
+      "type_key": "password",
+      "label": "Password",
+      "category": "text",
+      "storage_type": "encrypted_string",
+      "default_config": {
+        "masked": true,
+        "minLength": 8,
+        "excludeFromPlainExport": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 9,
+      "type_key": "description",
+      "label": "Description",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "maxLength": 5000,
+        "popupExcerptLength": 160
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 10,
+      "type_key": "serial_number",
+      "label": "Serial Number",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "uppercase": true,
+        "pattern": null
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 11,
+      "type_key": "ip_address",
+      "label": "IP Address",
+      "category": "text",
+      "storage_type": "string",
+      "default_config": {
+        "versions": [
+          4,
+          6
+        ],
+        "allowCidr": false
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 12,
+      "type_key": "integer",
+      "label": "Integer",
+      "category": "numeric",
+      "storage_type": "integer",
+      "default_config": {
+        "min": null,
+        "max": null,
+        "step": 1
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 13,
+      "type_key": "decimal_number",
+      "label": "Decimal Number",
+      "category": "numeric",
+      "storage_type": "number",
+      "default_config": {
+        "precision": 2,
+        "min": null,
+        "max": null,
+        "unit": null
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 14,
+      "type_key": "currency",
+      "label": "Currency",
+      "category": "numeric",
+      "storage_type": "decimal_string",
+      "default_config": {
+        "currencyCode": "EUR",
+        "precision": 2,
+        "min": 0,
+        "max": null
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 15,
+      "type_key": "percentage",
+      "label": "Percentage",
+      "category": "numeric",
+      "storage_type": "number",
+      "default_config": {
+        "min": 0,
+        "max": 100,
+        "precision": 2
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 16,
+      "type_key": "port_number",
+      "label": "Port Number",
+      "category": "numeric",
+      "storage_type": "integer",
+      "default_config": {
+        "min": 1,
+        "max": 65535
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 17,
+      "type_key": "rating",
+      "label": "Rating",
+      "category": "numeric",
+      "storage_type": "number",
+      "default_config": {
+        "min": 1,
+        "max": 5,
+        "step": 0.5,
+        "display": "stars"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 18,
+      "type_key": "date",
+      "label": "Date",
+      "category": "date_time",
+      "storage_type": "iso_date",
+      "default_config": {
+        "minDate": null,
+        "maxDate": null,
+        "displayFormat": "YYYY-MM-DD"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 19,
+      "type_key": "time",
+      "label": "Time",
+      "category": "date_time",
+      "storage_type": "iso_time",
+      "default_config": {
+        "format24h": true,
+        "stepMinutes": 1
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 20,
+      "type_key": "date_and_time",
+      "label": "Date and Time",
+      "category": "date_time",
+      "storage_type": "iso_datetime_utc",
+      "default_config": {
+        "timezoneMode": "local",
+        "minDateTime": null,
+        "maxDateTime": null
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 21,
+      "type_key": "boolean",
+      "label": "Yes/No (Boolean)",
+      "category": "selection",
+      "storage_type": "boolean",
+      "default_config": {
+        "defaultValue": false,
+        "trueLabel": "Yes",
+        "falseLabel": "No"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 22,
+      "type_key": "single_choice_dropdown",
+      "label": "Single-Choice Dropdown",
+      "category": "selection",
+      "storage_type": "string",
+      "default_config": {
+        "options": [],
+        "searchable": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 23,
+      "type_key": "multiple_choice_dropdown",
+      "label": "Multiple-Choice Dropdown",
+      "category": "selection",
+      "storage_type": "string_array",
+      "default_config": {
+        "options": [],
+        "minSelections": 0,
+        "maxSelections": null
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 24,
+      "type_key": "radio_group",
+      "label": "Radio Group",
+      "category": "selection",
+      "storage_type": "string",
+      "default_config": {
+        "options": [],
+        "layout": "vertical"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 25,
+      "type_key": "checkbox_group",
+      "label": "Checkbox Group",
+      "category": "selection",
+      "storage_type": "string_array",
+      "default_config": {
+        "options": [],
+        "minSelections": 0,
+        "maxSelections": null,
+        "columns": 1
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 26,
+      "type_key": "status",
+      "label": "Status",
+      "category": "classification",
+      "storage_type": "string",
+      "default_config": {
+        "options": [
+          {
+            "value": "active",
+            "label": "Active",
+            "color": "#16A34A"
+          }
+        ],
+        "defaultValue": "active"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 27,
+      "type_key": "importance_priority",
+      "label": "Importance / Priority",
+      "category": "classification",
+      "storage_type": "string",
+      "default_config": {
+        "options": [
+          {
+            "value": "low",
+            "label": "Low",
+            "weight": 1
+          },
+          {
+            "value": "medium",
+            "label": "Medium",
+            "weight": 2
+          },
+          {
+            "value": "high",
+            "label": "High",
+            "weight": 3
+          }
+        ]
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 28,
+      "type_key": "type",
+      "label": "Type",
+      "category": "classification",
+      "storage_type": "string",
+      "default_config": {
+        "options": [],
+        "drivesMarkerStyle": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 29,
+      "type_key": "area",
+      "label": "Area",
+      "category": "classification",
+      "storage_type": "string",
+      "default_config": {
+        "options": [],
+        "hierarchical": false
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 30,
+      "type_key": "address",
+      "label": "Address",
+      "category": "geographic",
+      "storage_type": "address_object",
+      "default_config": {
+        "components": [
+          "country",
+          "region",
+          "city",
+          "street",
+          "postal_code"
+        ]
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 31,
+      "type_key": "location",
+      "label": "Location",
+      "category": "geographic",
+      "storage_type": "location_object",
+      "default_config": {
+        "includeLabel": true,
+        "includeCoordinates": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 32,
+      "type_key": "geographic_coordinates",
+      "label": "Geographic Coordinates",
+      "category": "geographic",
+      "storage_type": "lat_lon_object",
+      "default_config": {
+        "srid": 4326,
+        "displayFormat": "DD"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 33,
+      "type_key": "latitude",
+      "label": "Latitude",
+      "category": "geographic",
+      "storage_type": "number",
+      "default_config": {
+        "min": -90,
+        "max": 90,
+        "precision": 6
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 34,
+      "type_key": "longitude",
+      "label": "Longitude",
+      "category": "geographic",
+      "storage_type": "number",
+      "default_config": {
+        "min": -180,
+        "max": 180,
+        "precision": 6
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 35,
+      "type_key": "map_location",
+      "label": "Map Location",
+      "category": "geographic",
+      "storage_type": "lat_lon_object",
+      "default_config": {
+        "srid": 4326,
+        "syncToPrimaryMarker": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 36,
+      "type_key": "image_upload",
+      "label": "Image Upload",
+      "category": "media_attachments",
+      "storage_type": "attachment_id_array",
+      "default_config": {
+        "allowedMime": [
+          "image/jpeg",
+          "image/png",
+          "image/webp"
+        ],
+        "maxSizeMb": 15,
+        "multiple": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 37,
+      "type_key": "photo",
+      "label": "Photo",
+      "category": "media_attachments",
+      "storage_type": "attachment_id_array",
+      "default_config": {
+        "allowedMime": [
+          "image/jpeg",
+          "image/png",
+          "image/webp"
+        ],
+        "allowCamera": true,
+        "preserveExif": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 38,
+      "type_key": "file_attachment",
+      "label": "File Attachment",
+      "category": "media_attachments",
+      "storage_type": "attachment_id_array",
+      "default_config": {
+        "allowedMime": [
+          "application/pdf",
+          "image/jpeg",
+          "image/png",
+          "image/webp"
+        ],
+        "maxSizeMb": 25,
+        "multiple": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 39,
+      "type_key": "document_attachment",
+      "label": "Document Attachment",
+      "category": "media_attachments",
+      "storage_type": "attachment_id_array",
+      "default_config": {
+        "allowedMime": [
+          "application/pdf"
+        ],
+        "maxSizeMb": 25,
+        "inlinePreview": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 40,
+      "type_key": "formula",
+      "label": "Formula / Calculated Field",
+      "category": "advanced",
+      "storage_type": "computed",
+      "default_config": {
+        "expression": "",
+        "outputType": "number",
+        "readOnly": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 41,
+      "type_key": "relationship",
+      "label": "Relationship / Linked Record",
+      "category": "advanced",
+      "storage_type": "uuid",
+      "default_config": {
+        "targetFormId": null,
+        "displayFieldKey": "name"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 42,
+      "type_key": "repeating_section",
+      "label": "Repeating Section / Repeating Group",
+      "category": "advanced",
+      "storage_type": "repeating_rows",
+      "default_config": {
+        "childFields": [],
+        "minRows": 0,
+        "maxRows": 100
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 43,
+      "type_key": "auto_increment",
+      "label": "Auto-increment Number",
+      "category": "additional",
+      "storage_type": "string",
+      "default_config": {
+        "prefix": "CMP-",
+        "padding": 5,
+        "startAt": 1,
+        "readOnly": true
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 44,
+      "type_key": "uuid",
+      "label": "Unique Identifier (UUID)",
+      "category": "additional",
+      "storage_type": "uuid",
+      "default_config": {
+        "autoGenerate": true,
+        "readOnly": true
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 45,
+      "type_key": "barcode",
+      "label": "Barcode",
+      "category": "additional",
+      "storage_type": "string",
+      "default_config": {
+        "symbology": "CODE128",
+        "allowScanner": true
+      },
+      "supports_unique": true
+    },
+    {
+      "number": 46,
+      "type_key": "qr_code",
+      "label": "QR Code",
+      "category": "additional",
+      "storage_type": "string",
+      "default_config": {
+        "maxLength": 2048,
+        "renderPreview": true,
+        "allowScanner": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 47,
+      "type_key": "color_picker",
+      "label": "Color Picker",
+      "category": "additional",
+      "storage_type": "hex_color",
+      "default_config": {
+        "pattern": "^#[0-9A-Fa-f]{6}$",
+        "presets": []
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 48,
+      "type_key": "signature",
+      "label": "Signature",
+      "category": "additional",
+      "storage_type": "attachment_id",
+      "default_config": {
+        "mimeType": "image/png",
+        "penColor": "#0F172A"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 49,
+      "type_key": "duration",
+      "label": "Duration",
+      "category": "additional",
+      "storage_type": "integer_seconds",
+      "default_config": {
+        "displayUnit": "minutes",
+        "minSeconds": 0
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 50,
+      "type_key": "time_zone",
+      "label": "Time Zone",
+      "category": "additional",
+      "storage_type": "iana_timezone",
+      "default_config": {
+        "defaultTz": "UTC"
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 51,
+      "type_key": "tags",
+      "label": "Tags",
+      "category": "additional",
+      "storage_type": "string_array",
+      "default_config": {
+        "allowCustomTags": true,
+        "maxTags": 20
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 52,
+      "type_key": "rich_text",
+      "label": "Multi-line Rich Text",
+      "category": "additional",
+      "storage_type": "sanitized_html",
+      "default_config": {
+        "allowedTags": [
+          "b",
+          "i",
+          "u",
+          "ul",
+          "ol",
+          "li",
+          "p",
+          "a"
+        ],
+        "maxLength": 20000
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 53,
+      "type_key": "user_reference",
+      "label": "User / Person Reference",
+      "category": "additional",
+      "storage_type": "uuid",
+      "default_config": {
+        "multiple": false,
+        "activeOnly": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 54,
+      "type_key": "multiple_relationship",
+      "label": "Multiple Relationship",
+      "category": "additional",
+      "storage_type": "uuid_array",
+      "default_config": {
+        "targetFormId": null,
+        "minItems": 0,
+        "maxItems": 50
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 55,
+      "type_key": "lookup_reference",
+      "label": "Lookup / Reference Field",
+      "category": "additional",
+      "storage_type": "computed_lookup",
+      "default_config": {
+        "relationshipFieldId": null,
+        "targetFieldId": null,
+        "readOnly": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 56,
+      "type_key": "created_date",
+      "label": "Created Date",
+      "category": "additional",
+      "storage_type": "iso_datetime_utc",
+      "default_config": {
+        "systemManaged": true,
+        "readOnly": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 57,
+      "type_key": "modified_date",
+      "label": "Modified Date",
+      "category": "additional",
+      "storage_type": "iso_datetime_utc",
+      "default_config": {
+        "systemManaged": true,
+        "readOnly": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 58,
+      "type_key": "created_by",
+      "label": "Created By",
+      "category": "additional",
+      "storage_type": "uuid",
+      "default_config": {
+        "systemManaged": true,
+        "readOnly": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 59,
+      "type_key": "modified_by",
+      "label": "Modified By",
+      "category": "additional",
+      "storage_type": "uuid",
+      "default_config": {
+        "systemManaged": true,
+        "readOnly": true
+      },
+      "supports_unique": false
+    },
+    {
+      "number": 60,
+      "type_key": "geographical_area_polygon",
+      "label": "Geographical Area / Polygon",
+      "category": "additional",
+      "storage_type": "geojson_polygon",
+      "default_config": {
+        "srid": 4326,
+        "validateClosedRing": true,
+        "renderOnMap": true
+      },
+      "supports_unique": false
+    }
+  ],
+  "extended_types": [
+    {
+      "number": 61,
+      "type_key": "date_range",
+      "label": "Date Range",
+      "category": "date_time",
+      "storage_type": "date_range_object",
+      "default_config": {
+        "minDate": null,
+        "maxDate": null
+      }
+    },
+    {
+      "number": 62,
+      "type_key": "geofence",
+      "label": "Geofence (Center + Radius)",
+      "category": "geographic",
+      "storage_type": "geofence_object",
+      "default_config": {
+        "srid": 4326,
+        "defaultRadiusMeters": 500
+      }
+    },
+    {
+      "number": 63,
+      "type_key": "matrix",
+      "label": "Matrix / Grid",
+      "category": "selection",
+      "storage_type": "matrix_object",
+      "default_config": {
+        "rows": [],
+        "columns": [],
+        "multiple": false
+      }
+    },
+    {
+      "number": 64,
+      "type_key": "divider",
+      "label": "Section Divider",
+      "category": "layout",
+      "storage_type": "none",
+      "default_config": {
+        "isDisplayOnly": true
+      }
+    },
+    {
+      "number": 65,
+      "type_key": "heading",
+      "label": "Heading / Instructional Text",
+      "category": "layout",
+      "storage_type": "none",
+      "default_config": {
+        "isDisplayOnly": true,
+        "level": 3
+      }
+    }
+  ]
+}

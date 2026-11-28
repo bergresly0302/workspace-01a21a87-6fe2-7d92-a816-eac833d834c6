@@ -1,0 +1,547 @@
+openapi: 3.0.3
+info:
+  title: Offline Company Mapping & Management System API
+  version: 3.1.0
+  description: >
+    Versioned REST API (/api/v1) for multi-organization company management,
+    60-field-type dynamic form builder, spatial queries, async import/export,
+    offline map metadata, and idempotent cursor-based synchronization.
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ApiError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code:
+              type: string
+              enum:
+                - AUTH_REQUIRED
+                - PERMISSION_DENIED
+                - FIELD_VALIDATION_FAILED
+                - FIELD_NOT_FOUND
+                - FIELD_IN_USE
+                - FORM_VERSION_CONFLICT
+                - DUPLICATE_RECORD
+                - INVALID_COORDINATES
+                - FILE_TOO_LARGE
+                - UNSUPPORTED_FORMAT
+                - SYNC_CONFLICT
+                - NETWORK_UNAVAILABLE
+                - STORAGE_FULL
+                - DATABASE_ERROR
+                - IMPORT_PARTIAL_FAILURE
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field_id: { type: string }
+                  field_name: { type: string }
+                  reason: { type: string }
+            request_id:
+              type: string
+              format: uuid
+    GeoPoint:
+      type: object
+      required: [latitude, longitude]
+      properties:
+        latitude: { type: number, minimum: -90, maximum: 90 }
+        longitude: { type: number, minimum: -180, maximum: 180 }
+    CompanyCreate:
+      type: object
+      required: [form_version_id, values]
+      properties:
+        form_version_id: { type: string, format: uuid }
+        values:
+          type: object
+          additionalProperties: true
+        location:
+          $ref: '#/components/schemas/GeoPoint'
+        area_polygon_geojson:
+          type: object
+    FieldCreate:
+      type: object
+      required: [field_key, label, category, type]
+      properties:
+        field_key: { type: string }
+        label: { type: string }
+        category:
+          type: string
+          enum: [text, numeric, date_time, selection, classification, geographic, media_attachments, advanced, additional]
+        type: { type: string }
+        section_id: { type: string, format: uuid }
+        required: { type: boolean, default: false }
+        position: { type: integer, default: 0 }
+        config:
+          type: object
+          additionalProperties: true
+    SyncPushRequest:
+      type: object
+      required: [device_id, organization_id, operations]
+      properties:
+        device_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        operations:
+          type: array
+          items:
+            type: object
+            required: [operation_id, entity_type, entity_id, operation, base_version, changed_fields]
+            properties:
+              operation_id: { type: string, format: uuid }
+              entity_type: { type: string, enum: [company, form, attachment] }
+              entity_id: { type: string, format: uuid }
+              operation: { type: string, enum: [create, update, delete, restore] }
+              base_version: { type: integer }
+              local_version: { type: integer }
+              form_version_id: { type: string, format: uuid }
+              changed_fields: { type: object, additionalProperties: true }
+              created_at: { type: string, format: date-time }
+
+paths:
+  /auth/login:
+    post:
+      security: []
+      summary: Authenticate user
+      responses:
+        '200': { description: Authenticated session tokens }
+        '401': { description: Invalid credentials }
+  /auth/refresh:
+    post:
+      security: []
+      summary: Refresh access token
+      responses:
+        '200': { description: Refreshed token pair }
+  /auth/logout:
+    post:
+      summary: End active session
+      responses:
+        '204': { description: Logged out }
+
+  /organizations:
+    get:
+      summary: List accessible organizations
+      responses:
+        '200': { description: Organization list }
+    post:
+      summary: Create organization
+      responses:
+        '201': { description: Created organization }
+  /organizations/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: Get organization
+      responses:
+        '200': { description: Organization details }
+    patch:
+      summary: Modify organization
+      responses:
+        '200': { description: Updated organization }
+  /organizations/{id}/members:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: List organization members
+      responses:
+        '200': { description: Member list }
+    post:
+      summary: Invite or add member
+      responses:
+        '201': { description: Added member }
+  /members/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      summary: Change membership
+      responses:
+        '200': { description: Membership updated }
+    delete:
+      summary: Remove membership
+      responses:
+        '204': { description: Membership removed }
+
+  /organizations/{id}/forms:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: List organization forms
+      responses:
+        '200': { description: Forms list }
+    post:
+      summary: Create form
+      responses:
+        '201': { description: Created form }
+  /forms/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: Get form
+      responses:
+        '200': { description: Form definition }
+    patch:
+      summary: Modify draft form
+      responses:
+        '200': { description: Draft updated }
+    delete:
+      summary: Remove form
+      responses:
+        '204': { description: Form removed }
+  /forms/{id}/versions:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Create new draft form version
+      responses:
+        '201': { description: Draft version created }
+  /forms/{id}/publish:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Publish immutable form version
+      responses:
+        '200': { description: Form published }
+  /forms/{id}/archive:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Archive form
+      responses:
+        '200': { description: Form archived }
+  /forms/{id}/validate:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Validate form rules, formulas, and dependency graph
+      responses:
+        '200': { description: Validation result }
+  /forms/{id}/preview:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Retrieve rendered preview schema
+      responses:
+        '200': { description: Preview schema }
+  /forms/{id}/fields:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: List form fields
+      responses:
+        '200': { description: Field list }
+    post:
+      summary: Add field (supports all 60 types)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FieldCreate' }
+      responses:
+        '201': { description: Draft field created }
+  /fields/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      summary: Modify field configuration
+      responses:
+        '200': { description: Field updated }
+    delete:
+      summary: Permanently remove field (subject to dependency & retention checks)
+      responses:
+        '204': { description: Field deleted }
+        '409':
+          description: Field in use by formulas, rules, or retention policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
+  /fields/{id}/archive:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Archive field from active form while preserving historical values
+      responses:
+        '200': { description: Field archived }
+
+  /companies:
+    get:
+      summary: List companies
+      responses:
+        '200': { description: Paginated company list }
+    post:
+      summary: Create company
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CompanyCreate' }
+      responses:
+        '201': { description: Company created }
+  /companies/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: Retrieve company
+      responses:
+        '200': { description: Company record }
+    patch:
+      summary: Modify company
+      responses:
+        '200': { description: Company updated }
+    delete:
+      summary: Soft-delete company
+      responses:
+        '204': { description: Company soft-deleted }
+  /companies/{id}/restore:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Restore soft-deleted company
+      responses:
+        '200': { description: Company restored }
+  /companies/{id}/duplicate:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Duplicate company record
+      responses:
+        '201': { description: Duplicated company }
+  /companies/search:
+    get:
+      summary: Search companies by core and searchable dynamic fields
+      responses:
+        '200': { description: Search results }
+  /companies/nearby:
+    get:
+      summary: Spatial query (radius, bbox, or polygon via PostGIS)
+      responses:
+        '200': { description: Nearby companies }
+  /companies/bulk:
+    post:
+      summary: Execute bulk company operations
+      responses:
+        '200': { description: Bulk operation result }
+
+  /organizations/{id}/settings:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: Retrieve organization settings
+      responses:
+        '200': { description: Settings object }
+    patch:
+      summary: Update organization settings
+      responses:
+        '200': { description: Settings updated }
+  /permissions:
+    get:
+      summary: List available system permissions
+      responses:
+        '200': { description: Permission list }
+  /roles:
+    get:
+      summary: List roles
+      responses:
+        '200': { description: Roles list }
+    post:
+      summary: Create role
+      responses:
+        '201': { description: Role created }
+  /roles/{id}:
+    patch:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Modify role
+      responses:
+        '200': { description: Role updated }
+  /roles/{id}/permissions:
+    put:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Assign permissions to role
+      responses:
+        '200': { description: Role permissions updated }
+  /users/{id}/permissions:
+    put:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Assign individual user permission overrides
+      responses:
+        '200': { description: User overrides updated }
+
+  /import/analyze:
+    post:
+      summary: Analyze uploaded import file (CSV/XLSX/JSON/GeoJSON/KML/KMZ/ZIP)
+      responses:
+        '200': { description: Detected columns and sample preview }
+  /import/preview:
+    post:
+      summary: Validate mapped columns and detect duplicates
+      responses:
+        '200': { description: Validation & duplicate preview }
+  /import/execute:
+    post:
+      summary: Execute batch import job
+      responses:
+        '202': { description: Import job started }
+  /import/jobs/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Poll import job progress and row errors
+      responses:
+        '200': { description: Import job status }
+  /export/jobs:
+    post:
+      summary: Create async export or full backup job
+      responses:
+        '202': { description: Export job started }
+  /export/jobs/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Poll export job status
+      responses:
+        '200': { description: Export job status }
+  /export/jobs/{id}/download:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Download exported artifact
+      responses:
+        '200': { description: Binary file download }
+
+  /sync/push:
+    post:
+      summary: Upload offline operations idempotently
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SyncPushRequest' }
+      responses:
+        '200': { description: Acknowledgements and detected conflicts }
+  /sync/pull:
+    get:
+      summary: Download incremental server changes since cursor
+      parameters:
+        - { name: cursor, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200': { description: Incremental changes and next cursor }
+  /sync/ack:
+    post:
+      summary: Confirm applied client operations
+      responses:
+        '200': { description: Checkpoint updated }
+  /sync/status:
+    get:
+      summary: Retrieve sync summary
+      responses:
+        '200': { description: Sync status }
+  /sync/conflicts:
+    get:
+      summary: List open synchronization conflicts
+      responses:
+        '200': { description: Conflict list }
+  /sync/conflicts/{id}/resolve:
+    post:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      summary: Resolve conflict (keep_local, keep_server, or field_merge)
+      responses:
+        '200': { description: Conflict resolved }
+
+  /companies/{id}/locations:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: List company locations
+      responses:
+        '200': { description: Company locations list }
+    post:
+      summary: Add location to company
+      responses:
+        '201': { description: Location added }
+  /geo/cities:
+    get:
+      summary: Offline-backed city gazetteer autocomplete
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Matching cities with WGS84 coordinates }
+  /saved-filters:
+    get:
+      summary: List saved filter presets
+      responses:
+        '200': { description: Saved filters }
+    post:
+      summary: Create saved filter preset
+      responses:
+        '201': { description: Saved filter created }
+  /notifications:
+    get:
+      summary: List per-user notifications
+      responses:
+        '200': { description: User notifications }
+  /notifications/read-all:
+    post:
+      summary: Mark all notifications read for current user
+      responses:
+        '200': { description: Updated count }
+  /archive/companies:
+    get:
+      summary: List soft-deleted companies for recovery
+      responses:
+        '200': { description: Archived companies }
+  /archive/forms:
+    get:
+      summary: List archived forms and archived fields
+      responses:
+        '200': { description: Archived forms }
+  /diagnostics:
+    post:
+      security: []
+      summary: Submit pre-auth client environment troubleshooting report
+      responses:
+        '200': { description: Report logged }
