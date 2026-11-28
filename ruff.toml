@@ -1,0 +1,31 @@
+# Ruff configuration for geocorp-gis/backend
+# Usage: ruff check geocorp-gis/backend   (from the repo root)
+line-length = 120
+target-version = "py310"
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "PIE", "RUF", "C4", "PERF", "FURB"]
+ignore = [
+  "B008",    # FastAPI idiom: Depends()/Annotated() in parameter defaults
+  "B023",    # progress closures are invoked synchronously within the same loop iteration
+  "BLE001",  # broad `except Exception` used intentionally for defensive tile/file I/O
+  "E402",    # environment setup intentionally precedes imports in tests/entrypoints
+  "E501",    # long lines kept in legacy code (formatter wraps new code at 120)
+  "RUF046",  # legacy numeric casts kept for clarity
+  "RUF100",   # unused-noqa noise from mixed tooling history
+  "ASYNC230", # defensive reads in async upload handlers
+  "UP017",    # keep datetime.UTC alias readable on older runtimes
+  "TRY201",   # verbose but explicit raise-in-try patterns kept as-is
+  "B904",     # HTTPException raised in except deliberately replaces the original error with an API response
+  "B905",     # zip() length mismatches are handled by callers; strict= would change legacy behavior
+  "PERF203",  # try/except inside hot loops is intentional (per-tile defensive I/O)
+  "PERF401",  # explicit append/extend loops kept for readability in the tile pipeline
+  "RUF001",   # typographic dashes/signs in user-facing strings are intentional
+  "SIM105",   # try/except/pass used as deliberate no-op fallbacks
+  "SIM108",   # if/else blocks kept where they read better than a ternary
+  "SIM103",   # early-return validation chains read better than one negated boolean
+  "PERF402",   # manual list-building kept where the source list is accumulated, not copied
+]
+
+[lint.per-file-ignores]
+"**/tests/*" = ["FURB192"]

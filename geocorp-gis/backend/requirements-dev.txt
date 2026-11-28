@@ -1,0 +1,8 @@
+# Development / CI tooling for geocorp-gis/backend
+# Install:  pip install -r requirements-dev.txt
+ruff>=0.17.0        # linter + formatter (config in repo-root ruff.toml)
+mypy>=1.13.0        # static type checker (informational baseline)
+pytest>=8.0.0       # test runner for function-style tests
+coverage>=7.4.0     # code coverage (works with tests/test_tile_repair.py)
+pre-commit>=3.7.0   # git hook manager (see .pre-commit-config.yaml)
+ipython>=8.0.0      # enhanced interactive Python shell

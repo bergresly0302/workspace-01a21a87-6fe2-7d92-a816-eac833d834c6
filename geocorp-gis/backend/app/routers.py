@@ -1,19 +1,21 @@
 import csv
+import hashlib
 import io
 import json
 import os
 import uuid
-import hashlib
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Response
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from .db import get_conn, now_iso, hash_pw, write_audit, CITIES_GAZETTEER, ALL_34_PERMISSIONS
+
 from .auth import create_token, get_auth_context, require_perm
+from .db import ALL_34_PERMISSIONS, CITIES_GAZETTEER, get_conn, hash_pw, now_iso, write_audit
 
 router = APIRouter(prefix="/api/v1")
 
 REGISTRY_PATH = os.path.join(os.path.dirname(__file__), "field_types_registry.json")
-with open(REGISTRY_PATH, "r", encoding="utf-8") as _f:
+with open(REGISTRY_PATH, encoding="utf-8") as _f:
     FIELD_REGISTRY = json.load(_f)
 
 class LoginReq(BaseModel):
@@ -129,7 +131,7 @@ def me(ctx: dict = Depends(get_auth_context)):
         "organization_id": ctx["org_id"],
         "role": ctx["role_name"],
         "organizations": [dict(o) for o in orgs],
-        "permissions": sorted(list(ctx["permissions"])),
+        "permissions": sorted(ctx["permissions"]),
     }
 
 @router.get("/geo/cities")
@@ -216,7 +218,7 @@ def update_company(company_id: str, body: dict, ctx: dict = Depends(get_auth_con
         updates["version"] = new_ver
         updates["updated_by"] = ctx["user_id"]
         updates["updated_at"] = now_iso()
-        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
         conn.execute(f"UPDATE companies SET {set_clause} WHERE id = ? AND organization_id = ?", [*updates.values(), company_id, ctx["org_id"]])
         conn.execute("INSERT INTO record_versions VALUES (?, ?, 'company', ?, ?, 'web', ?)", (str(uuid.uuid4()), ctx["org_id"], company_id, new_ver, now_iso()))
         write_audit(conn, ctx["org_id"], ctx["user_id"], ctx["email"], "company.update", "company", company_id, {"changed": list(updates.keys())})
@@ -528,7 +530,7 @@ async def import_upload(file: UploadFile = File(...), ctx: dict = Depends(get_au
     text = raw.decode("utf-8", errors="replace")
     fname = (file.filename or "upload.csv").lower()
     rows = []
-    if fname.endswith(".json") or fname.endswith(".geojson"):
+    if fname.endswith((".json", ".geojson")):
         parsed = json.loads(text)
         if isinstance(parsed, dict) and parsed.get("type") == "FeatureCollection":
             for feat in parsed.get("features", []):

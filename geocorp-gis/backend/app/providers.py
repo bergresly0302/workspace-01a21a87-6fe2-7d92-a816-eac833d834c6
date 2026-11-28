@@ -5,6 +5,7 @@ import os
 import threading
 import urllib.parse
 import urllib.request
+
 from PIL import Image
 
 PROVIDER_CACHE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".cache", "providers"))
@@ -362,7 +363,6 @@ def search_openaerialmap(west: float, south: float, east: float, north: float, l
     results = []
     for item in data.get("results", []):
         props = item.get("properties") or {}
-        tms = props.get("tms") or item.get("uuid")
         results.append({
             "id": item.get("_id") or item.get("uuid"),
             "title": item.get("title") or "OpenAerialMap Scene",
@@ -391,7 +391,7 @@ def search_geofabrik_extracts(query: str = "") -> dict:
             raw = resp.read()
         with open(cache_file, "wb") as f:
             f.write(raw)
-    with open(cache_file, "r", encoding="utf-8") as f:
+    with open(cache_file, encoding="utf-8") as f:
         idx = json.load(f)
 
     q = query.strip().lower()
@@ -441,7 +441,7 @@ def _load_natural_earth_dataset(dataset_key: str) -> dict:
                 raw = resp.read()
             with open(local_path, "wb") as f:
                 f.write(raw)
-    with open(local_path, "r", encoding="utf-8") as f:
+    with open(local_path, encoding="utf-8") as f:
         return json.load(f)
 
 

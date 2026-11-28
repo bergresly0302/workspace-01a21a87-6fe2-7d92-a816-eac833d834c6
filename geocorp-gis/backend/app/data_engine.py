@@ -1,6 +1,5 @@
 import csv
 import io
-import json
 import math
 import os
 import sqlite3
@@ -8,6 +7,7 @@ import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+
 from PIL import Image, ImageDraw
 
 # ---------------------------------------------------------------------------

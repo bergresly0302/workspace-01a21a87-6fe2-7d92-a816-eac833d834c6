@@ -184,6 +184,11 @@ location /     { root /var/www/geocorp/dist; try_files $uri /index.html; }
 
 ## 6. Running tests
 
+> **Python development tools** (ruff, mypy, coverage, pre-commit, debugging, IPython,
+> SQLite/MBTiles inspection, API testing, CI gate): see **[PYTHON_DEV_TOOLS.md](PYTHON_DEV_TOOLS.md)**
+> — dev dependencies install with `pip install -r geocorp-gis/backend/requirements-dev.txt`.
+
+
 ```bash
 cd geocorp-gis/backend
 # (venv with requirements installed)

@@ -1,5 +1,4 @@
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import csv
 import io
 import json
@@ -14,36 +13,39 @@ import time
 import urllib.request
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image, ImageDraw
 from pydantic import BaseModel
+
 from .auth import get_auth_context, require_perm
+from .data_engine import (
+    geojson_to_topojson,
+    inspect_pmtiles_header,
+    netcdf_to_png_preview_and_bounds,
+    parse_csv_geo_bytes,
+    parse_gpkg_bytes,
+    parse_gpx_bytes,
+    parse_kml_bytes,
+    parse_kmz_bytes,
+    parse_osm_pbf_bytes,
+    parse_shapefile_bytes,
+    parse_shapefile_zip_bytes,
+    raster_image_to_mbtiles,
+    rasterize_vector_mbtile_fallback,
+)
 from .db import get_conn, now_iso, write_audit
 from .providers import (
     PROVIDER_CATALOG,
     build_provider_tile_url,
-    render_terrarium_hillshade_tile,
-    search_copernicus_stac,
-    search_openaerialmap,
-    search_geofabrik_extracts,
     clip_natural_earth_layer,
     fetch_osm_overpass_features,
-)
-from .data_engine import (
-    geojson_to_topojson,
-    parse_kml_bytes,
-    parse_kmz_bytes,
-    parse_gpx_bytes,
-    parse_csv_geo_bytes,
-    parse_gpkg_bytes,
-    parse_shapefile_bytes,
-    parse_shapefile_zip_bytes,
-    parse_osm_pbf_bytes,
-    raster_image_to_mbtiles,
-    netcdf_to_png_preview_and_bounds,
-    inspect_pmtiles_header,
-    rasterize_vector_mbtile_fallback,
+    render_terrarium_hillshade_tile,
+    search_copernicus_stac,
+    search_geofabrik_extracts,
+    search_openaerialmap,
 )
 
 router = APIRouter(prefix="/api/v1")
@@ -61,7 +63,7 @@ DOWNLOAD_JOBS_LOCK = threading.Lock()
 def get_save_dir() -> str:
     if os.path.exists(SAVE_CONFIG_PATH):
         try:
-            with open(SAVE_CONFIG_PATH, "r", encoding="utf-8") as f:
+            with open(SAVE_CONFIG_PATH, encoding="utf-8") as f:
                 p = json.load(f).get("save_dir")
                 if isinstance(p, str) and p.strip():
                     os.makedirs(p.strip(), exist_ok=True)
@@ -1629,8 +1631,6 @@ def _execute_extent_download(
     south = max(-85.05112878, min(85.05112878, body.south))
     north = max(-85.05112878, min(85.05112878, body.north))
     fmt = "jpg" if body.tile_format.lower() in ("jpg", "jpeg") else "png"
-    url_tpl = body.custom_tile_url.strip() if body.provider == "custom_xyz" else PROVIDER_TILE_URLS.get(body.provider, "")
-    total_tiles = sum(len(v) for v in tiles_by_zoom.values())
 
     # Check disk capacity dynamically instead of arbitrary tile caps
     free_bytes = shutil.disk_usage(os.path.dirname(mbtiles_path) or get_save_dir()).free
@@ -1902,7 +1902,7 @@ def _execute_extent_download(
 
 def _persist_job(job: dict, job_type: str = "extent_download", payload: dict | None = None):
     try:
-        state_copy = {k: v for k, v in job.items() if k not in ("_control",)}
+        state_copy = {k: v for k, v in job.items() if k != "_control"}
         ts = now_iso()
         with get_conn() as conn:
             conn.execute(
@@ -2305,7 +2305,7 @@ def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_aut
 
     if not missing:
         # Everything already present — refresh coverage stats and finish immediately.
-        cov = _finalize_complete_mbtiles(body.dataset_id, ctx, mbtiles_path, coverage, report)
+        _finalize_complete_mbtiles(body.dataset_id, ctx, mbtiles_path, coverage, report)
         with get_conn() as conn:
             row2 = conn.execute("SELECT * FROM map_datasets WHERE id = ? AND organization_id = ?", (body.dataset_id, ctx["org_id"])).fetchone()
         with DOWNLOAD_JOBS_LOCK:
@@ -2554,7 +2554,7 @@ async def import_map_layer(
         return {"id": ds_id, "name": display_name, "format": "pmtiles", "size_bytes": len(raw), "is_active": True, "coverage": coverage}
 
     # 3. Vector JSON formats: GeoJSON / TopoJSON
-    if fname.endswith(".topojson") or fname.endswith(".geojson") or fname.endswith(".json"):
+    if fname.endswith((".topojson", ".geojson", ".json")):
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except Exception as e:
@@ -2594,7 +2594,7 @@ async def import_map_layer(
             return _save_vector_fc(parse_shapefile_bytes(raw), "shp->geojson", "shapefile")
         if fname.endswith(".zip"):
             return _save_vector_fc(parse_shapefile_zip_bytes(raw), "shp.zip->geojson", "shapefile-zip")
-        if fname.endswith(".osm.pbf") or fname.endswith(".pbf"):
+        if fname.endswith((".osm.pbf", ".pbf")):
             return _save_vector_fc(parse_osm_pbf_bytes(raw), "osm.pbf->geojson", "osm-pbf")
     except HTTPException:
         raise
@@ -2661,7 +2661,7 @@ def serve_resilient_live_tile(provider: str, z: int, x: int, y: int, date: str =
     url_tpl = PROVIDER_TILE_URLS.get(provider)
     if not url_tpl:
         raise HTTPException(status_code=404, detail="Unknown provider")
-    for delta in range(0, min(z, 6) + 1):
+    for delta in range(min(z, 6) + 1):
         pz = z - delta
         px = x >> delta
         py = y >> delta
@@ -3013,7 +3013,7 @@ def generate_hybrid_suite(body: HybridSuiteReq, ctx: dict = Depends(get_auth_con
         done_units = 0
         bytes_acc = 0
         try:
-            for r_idx, (role, ds_name, prov, content_type, z_idx, op, fmt) in enumerate(raster_specs):
+            for role, ds_name, prov, content_type, z_idx, op, fmt in raster_specs:
                 ds_id = f"ds-{uuid.uuid4().hex[:10]}"
                 target_path = _unique_target_path(save_dir, ds_name, "mbtiles")
                 req = DownloadExtentReq(

@@ -8,6 +8,12 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Runtime artifacts (server-generated)
 geocorp-gis/backend/save_path_config.json

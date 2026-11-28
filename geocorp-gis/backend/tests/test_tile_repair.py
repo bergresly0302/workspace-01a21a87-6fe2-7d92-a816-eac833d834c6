@@ -2,26 +2,25 @@
 
 Run:  python geocorp-gis/backend/tests/test_tile_repair.py
 Uses a temp SQLite DB (GEOCORP_DB_PATH) and a simulated flaky tile provider —
-no real network access required.
+no real network access required. A unique temp root per process, so parallel
+runs never collide.
 """
 import io
 import json
 import os
-import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 
-TEST_ROOT = "/tmp/geotest"
-shutil.rmtree(TEST_ROOT, ignore_errors=True)
-os.makedirs(TEST_ROOT, exist_ok=True)
+TEST_ROOT = tempfile.mkdtemp(prefix="geotest-")
 os.environ["GEOCORP_DB_PATH"] = os.path.join(TEST_ROOT, "app.db")
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "geocorp-gis", "backend"))
 
-from app.db import init_db  # noqa: E402
 from app import map_layers as ml  # noqa: E402
+from app.db import init_db  # noqa: E402
 
 init_db()
 
@@ -217,6 +216,7 @@ print("T4 PASS: idempotent — no gaps, no refetches")
 assert ml._reencode_tile_bytes(b"not-an-image", "jpg") == b"not-an-image"
 good = ml._reencode_tile_bytes(_make_png(1), "jpg")
 from PIL import Image  # noqa: E402
+
 assert Image.open(io.BytesIO(good)).format == "JPEG"
 print("T5 PASS: reencode helper")
 
