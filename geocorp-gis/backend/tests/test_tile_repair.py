@@ -26,6 +26,9 @@ from app import map_layers as ml  # noqa: E402
 init_db()
 
 SAVE_DIR = os.path.join(TEST_ROOT, "downloads")
+# Redirect the save-path config into the temp dir so the test never clobbers
+# the real geocorp-gis/backend/save_path_config.json
+ml.SAVE_CONFIG_PATH = os.path.join(TEST_ROOT, "save_path_config.json")
 ml.set_save_dir(SAVE_DIR)
 
 CTX = {
