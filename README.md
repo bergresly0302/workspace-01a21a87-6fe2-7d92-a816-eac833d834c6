@@ -40,7 +40,7 @@ cd geocorp-gis/backend
 
 # Create and activate a virtual environment (recommended; required on Debian/Ubuntu 22.04+)
 python3 -m venv .venv
-source .venv/bin/activate          # Windows (PowerShell): .venv\Scripts\Activate.ps1
+source .venv/bin/activate          # Windows CMD: .venv\Scripts\activate.bat · PowerShell: .venv\Scripts\Activate.ps1
 
 # Install Python dependencies
 pip install --upgrade pip
@@ -67,7 +67,8 @@ pydantic>=2.9.0                 # request validation
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Windows equivalent: `uvicorn app.main:app --host 0.0.0.0 --port 8000` (same command).
+Windows CMD (venv activated via `.venv\Scripts\activate.bat`): `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`
+— `python -m uvicorn` works even if `Scripts\` is not on PATH; `--reload` auto-restarts on code changes.
 
 **Verify:**
 
@@ -351,6 +352,9 @@ curl -X POST http://127.0.0.1:8000/api/v1/map-datasets/import \
 | Symptom | Fix |
 | --- | --- |
 | `pip` errors: *externally-managed-environment* | Activate the venv (`.venv/bin/activate`) — see §2 |
+| Windows: `[SSL: CERTIFICATE_VERIFY_FAILED] certificate is not yet valid` | Your **system clock is wrong** (set in the past). Settings ▸ Time & Language ▸ Date & time ▸ *Set time automatically* ▸ **Sync now**, verify with `date`, then retry `python -m pip install --upgrade pip`. Only if a corporate proxy/AV inspects TLS: add `--trusted-host pypi.org --trusted-host files.pythonhosted.org` (last resort — disables cert verification for that install) |
+| Windows: `'uvicorn' is not recognized as an internal or external command` | The venv is not active (packages never installed) or PATH misses it. In **CMD** run `.venv\Scripts\activate.bat` (note: `Activate.ps1` is PowerShell-only and does **nothing useful in cmd.exe**); then run `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload` — the `python -m` form never depends on PATH |
+| Windows: pip installed into global Python, not the venv | After `activate.bat`, check `where python` — it must print `...\geocorp-gis\backend\.venv\Scripts\python.exe`. Reinstall with the venv active: `pip install -r requirements.txt` |
 | `npm error EBADENGINE` / Vite won't start | Node too old — install Node 20.19+ or 22 LTS |
 | Frontend `502/ERR_CONNECTION` on API calls | Backend not running on `127.0.0.1:8000`, or proxy target in `vite.config.ts` differs |
 | Port already in use | Backend: `uvicorn ... --port 8001` + update vite proxy · Frontend: `npm run dev -- --port 5174` |

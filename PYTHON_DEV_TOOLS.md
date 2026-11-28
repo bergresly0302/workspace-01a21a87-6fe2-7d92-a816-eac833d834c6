@@ -13,7 +13,7 @@ and the test suite were actually run). Unless noted otherwise, run them from the
 cd geocorp-gis/backend
 
 python3 -m venv .venv                 # create
-source .venv/bin/activate             # activate (Windows: .venv\Scripts\Activate.ps1)
+source .venv/bin/activate             # Windows CMD: .venv\Scripts\activate.bat · PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 
 pip install -r requirements.txt       # runtime deps (fastapi, uvicorn, pillow, pydantic, multipart)
@@ -50,6 +50,8 @@ pip download -d ./wheels -r requirements.txt   # pre-fetch wheels (offline insta
 cd geocorp-gis/backend && source .venv/bin/activate
 
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+# Windows CMD (after .venv\Scripts\activate.bat) — use module form, PATH-safe:
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 * `--reload` watches `./` and restarts on any `.py` change (verified working).
