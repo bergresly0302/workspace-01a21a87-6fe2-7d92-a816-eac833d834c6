@@ -356,6 +356,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/map-datasets/import \
 | Windows: `'uvicorn' is not recognized as an internal or external command` | The venv is not active (packages never installed) or PATH misses it. In **CMD** run `.venv\Scripts\activate.bat` (note: `Activate.ps1` is PowerShell-only and does **nothing useful in cmd.exe**); then run `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload` — the `python -m` form never depends on PATH |
 | Windows: pip installed into global Python, not the venv | After `activate.bat`, check `where python` — it must print `...\geocorp-gis\backend\.venv\Scripts\python.exe`. Reinstall with the venv active: `pip install -r requirements.txt` |
 | `npm error EBADENGINE` / Vite won't start | Node too old — install Node 20.19+ or 22 LTS |
+| Windows: `'npm' is not recognized` (or `node`) | Node.js is not installed — `winget install OpenJS.NodeJS.LTS` or the .msi from https://nodejs.org (LTS), then **close and reopen the terminal** so PATH updates, verify `node -v` ≥ 20.19 / 22.x and `npm -v`. npm ships with Node — there is no separate npm install |
 | Frontend `502/ERR_CONNECTION` on API calls | Backend not running on `127.0.0.1:8000`, or proxy target in `vite.config.ts` differs |
 | Port already in use | Backend: `uvicorn ... --port 8001` + update vite proxy · Frontend: `npm run dev -- --port 5174` |
 | `401 Invalid or expired token` | Log in again (tokens last 12 h) or set `JWT_SECRET` consistently across restarts |
