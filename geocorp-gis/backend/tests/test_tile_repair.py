@@ -1,0 +1,305 @@
+"""Functional test for optimized tile download + complete-missing-tiles repair.
+
+Run:  python geocorp-gis/backend/tests/test_tile_repair.py
+Uses a temp SQLite DB (GEOCORP_DB_PATH) and a simulated flaky tile provider —
+no real network access required.
+"""
+import io
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import time
+
+TEST_ROOT = "/tmp/geotest"
+shutil.rmtree(TEST_ROOT, ignore_errors=True)
+os.makedirs(TEST_ROOT, exist_ok=True)
+os.environ["GEOCORP_DB_PATH"] = os.path.join(TEST_ROOT, "app.db")
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+sys.path.insert(0, os.path.join(REPO, "geocorp-gis", "backend"))
+
+from app.db import init_db  # noqa: E402
+from app import map_layers as ml  # noqa: E402
+
+init_db()
+
+SAVE_DIR = os.path.join(TEST_ROOT, "downloads")
+ml.set_save_dir(SAVE_DIR)
+
+CTX = {
+    "org_id": "org-test",
+    "user_id": "user-test",
+    "email": "test@example.com",
+    "permissions": ["maps.download", "maps.import", "companies.view"],
+}
+
+# ---------------------------------------------------------------------------
+# Fake tile HTTP layer (flaky): fails first N calls per tile, then succeeds
+# ---------------------------------------------------------------------------
+import urllib.request  # noqa: E402
+
+CALLS = {}
+FLAKY_FAIL_FIRST = 2          # first 2 calls per tile fail, then succeed
+ALWAYS_FAIL = set()           # (z, x, y) tuples that never succeed
+
+PNG_BYTES = {}
+
+
+def _make_png(seed: int) -> bytes:
+    from PIL import Image
+    if seed in PNG_BYTES:
+        return PNG_BYTES[seed]
+    img = Image.new("RGB", (256, 256), (seed % 255, (seed * 7) % 255, (seed * 13) % 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    PNG_BYTES[seed] = buf.getvalue()
+    return PNG_BYTES[seed]
+
+
+class FakeResp:
+    def __init__(self, data: bytes, status: int = 200):
+        self._data = data
+        self.status = status
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+REQUESTED_URLS = []
+
+
+def fake_urlopen(req, timeout=None):
+    import re
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    REQUESTED_URLS.append(url)
+    # Google style: https://mtN.google.com/vt/lyrs=s&x={x}&y={y}&z={z} (no '?')
+    m = re.search(r"x=(\d+)[&/]y=(\d+)[&/]z=(\d+)", url)
+    if m:
+        x, y, z = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        try:
+            parts = url.rstrip("/").split("/")
+            z, x, y = int(parts[-3]), int(parts[-2]), int(parts[-1])
+        except Exception:
+            z = x = y = 0
+    key = (z, x, y)
+    CALLS[key] = CALLS.get(key, 0) + 1
+    if key in ALWAYS_FAIL:
+        raise OSError("simulated network failure")
+    if CALLS[key] <= FLAKY_FAIL_FIRST:
+        raise OSError("simulated transient network failure")
+    return FakeResp(_make_png(z * 100000 + x * 100 + y))
+
+
+urllib.request.urlopen = fake_urlopen
+ml.urllib.request.urlopen = fake_urlopen  # module shares urllib.request
+
+# ---------------------------------------------------------------------------
+# T1: _fetch_remote_tile retries with backoff and rotates Google hosts
+# ---------------------------------------------------------------------------
+CALLS.clear()
+REQUESTED_URLS.clear()
+raw = ml._fetch_remote_tile("google_satellite", 3, 4, 5, attempts=3)
+assert raw is not None, "T1 FAIL: flaky fetch should succeed after retries"
+assert CALLS[(3, 4, 5)] == 3, f"T1 FAIL: expected 3 attempts (2 fail + 1 ok), got {CALLS[(3, 4, 5)]}"
+hosts = {u.split("//")[1].split("/")[0] for u in REQUESTED_URLS}
+assert len(hosts) >= 2, f"T1 FAIL: expected Google host rotation, got {hosts}"
+ALWAYS_FAIL.add((9, 9, 9))
+CALLS.clear()
+assert ml._fetch_remote_tile("google_satellite", 9, 9, 9, attempts=2) is None, "T1 FAIL: should return None"
+assert CALLS[(9, 9, 9)] == 2, "T1 FAIL: attempts not honored"
+ALWAYS_FAIL.clear()
+print(f"T1 PASS: retry+backoff+host rotation OK (hosts seen: {sorted(hosts)})")
+
+# ---------------------------------------------------------------------------
+# T2: _execute_extent_download completes pyramid despite transient failures
+# ---------------------------------------------------------------------------
+from app.map_layers import DownloadExtentReq, _enumerate_xyz_tiles_by_zoom  # noqa: E402
+
+WEST, SOUTH, EAST, NORTH = -0.15, 51.40, 0.15, 51.55
+MIN_Z, MAX_Z = 0, 4
+tiles_by_zoom = _enumerate_xyz_tiles_by_zoom(WEST, SOUTH, EAST, NORTH, MIN_Z, MAX_Z, None)
+expected = sum(len(v) for v in tiles_by_zoom.values())
+print(f"   expected tiles: {expected} across z{MIN_Z}..z{MAX_Z}")
+
+body = DownloadExtentReq(
+    name="Test_Satellite_Imagery",
+    provider="google_satellite",
+    layer_content="satellite",
+    west=WEST, south=SOUTH, east=EAST, north=NORTH,
+    min_zoom=MIN_Z, max_zoom=MAX_Z,
+    tile_format="jpg",
+    native_only=True,
+)
+ds_id = "ds-testrepair01"
+path = os.path.join(SAVE_DIR, "Test_Satellite_Imagery.mbtiles")
+
+# Two tiles never succeed → reported missing, not silently dropped
+perma_fail = sorted(tiles_by_zoom[MAX_Z])[0][:3]
+perma_fail2 = sorted(tiles_by_zoom[MAX_Z])[1][:3]
+ALWAYS_FAIL.add(perma_fail)
+ALWAYS_FAIL.add(perma_fail2)
+
+t0 = time.time()
+ds = ml._execute_extent_download(body, CTX, path, ds_id, tiles_by_zoom, None, None)
+elapsed = time.time() - t0
+cov = ds["coverage"]
+conn = sqlite3.connect(path)
+count = conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+conn.close()
+
+assert cov["expected_tiles"] == expected, f"T2 FAIL: expected_tiles {cov['expected_tiles']} != {expected}"
+assert count == expected - 2, f"T2 FAIL: tile rows {count} != {expected - 2}"
+assert cov["missing_tiles"] == 2, f"T2 FAIL: missing_tiles {cov['missing_tiles']} != 2"
+assert cov["repaired_tiles"] > 0, "T2 FAIL: repair phase did not run"
+print(f"T2 PASS: download w/ flaky network -> {count} rows, missing={cov['missing_tiles']}, "
+      f"repaired={cov['repaired_tiles']} ({elapsed:.1f}s)")
+
+# ---------------------------------------------------------------------------
+# T3: start_complete_mbtiles fills the remaining gaps (provider now healthy)
+# ---------------------------------------------------------------------------
+ALWAYS_FAIL.clear()
+CALLS.clear()
+
+rep = ml.start_complete_mbtiles(ml.CompleteMbtilesReq(dataset_id=ds_id), CTX)
+assert rep["status"] in ("running", "completed"), f"T3 FAIL: status {rep['status']}"
+assert rep["total_tiles"] == 2, f"T3 FAIL: total_tiles {rep['total_tiles']} != 2"
+
+deadline = time.time() + 30
+job = rep
+while job["status"] == "running" and time.time() < deadline:
+    time.sleep(0.2)
+    with ml.DOWNLOAD_JOBS_LOCK:
+        job = {k: v for k, v in ml.DOWNLOAD_JOBS[rep["job_id"]].items() if k != "_control"}
+
+assert job["status"] == "completed", f"T3 FAIL: job status {job['status']} err={job.get('error')}"
+rpt = job["repair_report"]
+assert rpt["missing_before"] == 2, f"T3 FAIL: missing_before {rpt['missing_before']}"
+assert rpt["filled"] == 2, f"T3 FAIL: filled {rpt['filled']}"
+assert rpt["still_missing"] == 0, f"T3 FAIL: still_missing {rpt['still_missing']}"
+
+conn = sqlite3.connect(path)
+count2 = conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+conn.close()
+assert count2 == expected, f"T3 FAIL: rows {count2} != {expected}"
+
+with ml.get_conn() as dbconn:
+    row = dbconn.execute("SELECT coverage_json FROM map_datasets WHERE id = ?", (ds_id,)).fetchone()
+cov2 = json.loads(row["coverage_json"])
+assert cov2["missing_tiles"] == 0, f"T3 FAIL: coverage missing_tiles {cov2['missing_tiles']}"
+assert cov2["tile_count"] == expected, f"T3 FAIL: coverage tile_count {cov2['tile_count']}"
+print(f"T3 PASS: complete-mbtiles filled {rpt['filled']} tiles -> coverage missing=0, rows={count2}")
+
+# ---------------------------------------------------------------------------
+# T4: idempotency — second run finds nothing missing, refetches nothing
+# ---------------------------------------------------------------------------
+CALLS.clear()
+rep2 = ml.start_complete_mbtiles(ml.CompleteMbtilesReq(dataset_id=ds_id), CTX)
+assert rep2["status"] == "completed", "T4 FAIL: should complete immediately"
+assert rep2["repair_report"]["missing_before"] == 0, "T4 FAIL: should find no gaps"
+assert len(CALLS) == 0, "T4 FAIL: should not refetch anything"
+print("T4 PASS: idempotent — no gaps, no refetches")
+
+# ---------------------------------------------------------------------------
+# T5: _reencode_tile_bytes keeps valid bytes on garbage input
+# ---------------------------------------------------------------------------
+assert ml._reencode_tile_bytes(b"not-an-image", "jpg") == b"not-an-image"
+good = ml._reencode_tile_bytes(_make_png(1), "jpg")
+from PIL import Image  # noqa: E402
+assert Image.open(io.BytesIO(good)).format == "JPEG"
+print("T5 PASS: reencode helper")
+
+# ---------------------------------------------------------------------------
+# T6: exact_filename resolves to a fixed path + deterministic dataset id
+# ---------------------------------------------------------------------------
+req_exact = DownloadExtentReq(
+    name="02_Satellite_Imagery",
+    provider="google_satellite",
+    west=WEST, south=SOUTH, east=EAST, north=NORTH,
+    min_zoom=MIN_Z, max_zoom=MAX_Z,
+    exact_filename=True,
+)
+ds_a, path_a = ml._resolve_download_target(req_exact, SAVE_DIR)
+ds_b, path_b = ml._resolve_download_target(req_exact, SAVE_DIR)
+assert os.path.basename(path_a) == "02_Satellite_Imagery.mbtiles", f"T6 FAIL: {path_a}"
+assert path_a == path_b and ds_a == ds_b, "T6 FAIL: exact target must be deterministic"
+assert not path_a.endswith("_2.mbtiles"), "T6 FAIL: exact filename must not get a unique suffix"
+
+# Non-exact mode must add a unique suffix once the target file already exists
+if not os.path.exists(path_a):
+    open(path_a, "a").close()
+req_plain = DownloadExtentReq(
+    name="02_Satellite_Imagery",
+    provider="google_satellite",
+    west=WEST, south=SOUTH, east=EAST, north=NORTH,
+    min_zoom=MIN_Z, max_zoom=MAX_Z,
+)
+ds_c, path_c = ml._resolve_download_target(req_plain, SAVE_DIR)
+assert path_c != path_a, "T6 FAIL: non-exact mode should use unique suffix when file exists"
+assert path_c.endswith("_2.mbtiles"), f"T6 FAIL: expected _2 suffix, got {path_c}"
+print(f"T6 PASS: exact target {os.path.basename(path_a)} (id {ds_a}) vs unique {os.path.basename(path_c)}")
+
+# ---------------------------------------------------------------------------
+# T7: dedicated download job writes 02_Satellite_Imagery.mbtiles and resumes
+# ---------------------------------------------------------------------------
+sat_body = DownloadExtentReq(
+    name="02_Satellite_Imagery",
+    provider="google_satellite",
+    layer_content="satellite",
+    west=WEST, south=SOUTH, east=EAST, north=NORTH,
+    min_zoom=MIN_Z, max_zoom=MAX_Z,
+    tile_format="jpg",
+    native_only=True,
+    exact_filename=True,
+)
+sat_path = os.path.join(SAVE_DIR, "02_Satellite_Imagery.mbtiles")
+if os.path.exists(sat_path):
+    os.remove(sat_path)
+
+job1 = ml.start_download_job(sat_body, CTX)
+assert os.path.basename(job1["save_path"]) == "02_Satellite_Imagery.mbtiles", f"T7 FAIL: {job1['save_path']}"
+
+def _wait_job(job_id: str, timeout: float = 60) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with ml.DOWNLOAD_JOBS_LOCK:
+            j = {k: v for k, v in ml.DOWNLOAD_JOBS[job_id].items() if k != "_control"}
+        if j["status"] not in ("running", "paused"):
+            return j
+        time.sleep(0.2)
+    raise AssertionError("T7 FAIL: job did not finish in time")
+
+j1 = _wait_job(job1["job_id"])
+assert j1["status"] == "completed", f"T7 FAIL: {j1['status']} err={j1.get('error')}"
+ds_id_1 = j1["dataset"]["id"]
+rows1 = sqlite3.connect(sat_path).execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+assert rows1 == expected, f"T7 FAIL: rows {rows1} != {expected}"
+
+# Punch2 holes, then re-run the same request → resumes into the same file & fills gaps
+ALWAYS_FAIL.clear()
+conn = sqlite3.connect(sat_path)
+holes = conn.execute("SELECT zoom_level, tile_column, tile_row FROM tiles LIMIT 2").fetchall()
+for hz, hx, hy in holes:
+    conn.execute("DELETE FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?", (hz, hx, hy))
+conn.commit()
+conn.close()
+assert sqlite3.connect(sat_path).execute("SELECT COUNT(*) FROM tiles").fetchone()[0] == expected - 2
+
+job2 = ml.start_download_job(sat_body, CTX)
+assert job2["save_path"] == job1["save_path"], "T7 FAIL: re-run must resume into the same file"
+j2 = _wait_job(job2["job_id"])
+assert j2["status"] == "completed", f"T7 FAIL: rerun {j2['status']} err={j2.get('error')}"
+assert j2["dataset"]["id"] == ds_id_1, "T7 FAIL: re-run must update the same dataset row"
+rows2 = sqlite3.connect(sat_path).execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+assert rows2 == expected, f"T7 FAIL: resumed rows {rows2} != {expected}"
+print(f"T7 PASS: dedicated download -> 02_Satellite_Imagery.mbtiles ({rows1} tiles, resume filled {rows2})")
+
+print("\nALL TESTS PASSED")

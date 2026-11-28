@@ -1,0 +1,22 @@
+# Dependencies & build output
+node_modules/
+dist/
+.vite/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Runtime artifacts (server-generated)
+geocorp-gis/backend/save_path_config.json
+geocorp-gis/backend/map_layers/
+*.mbtiles-journal
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Editor / OS
+.DS_Store
+*.swp

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   Layers, Upload, Download, Trash2, Eye, EyeOff, MapPin, Globe,
   Mountain, Satellite, Info, CheckCircle2, AlertTriangle, Compass, FolderOpen, Clock,
-  Pause, Play, XCircle, Sparkles, Search
+  Pause, Play, XCircle, Sparkles, Search, RefreshCw, Database
 } from 'lucide-react';
 import { Button, Card, Badge } from '../components/ui/Primitives';
 import type { Lang, TranslationKey } from '../lib/i18n';
@@ -38,6 +38,7 @@ interface Props {
     imagery_date?: string;
     native_only?: boolean;
     update_dataset_id?: string | null;
+    exact_filename?: boolean;
   }) => Promise<MapDataset>;
   onGenerateHybridSuite: (payload: {
     name: string;
@@ -176,9 +177,31 @@ interface Props {
   onExportTopoJson: (ds: MapDataset) => Promise<void>;
   onCacheOffline: (ds: MapDataset) => Promise<void>;
   onClearOfflineCache: (ds: MapDataset) => Promise<void>;
+  onCompleteMbtiles: (ds: MapDataset) => Promise<{
+    expected: number;
+    present_before: number;
+    missing_before: number;
+    filled: number;
+    still_missing: number;
+    tile_count: number;
+  }>;
   onZoomToLayer: (ds: MapDataset) => void;
   onPickExtentOnMap: () => void;
 }
+
+// Global tile pyramid reference (full world): [zoom, tiles across, total tiles]
+const SAT_PYRAMID_ROWS: [number, number, number][] = [
+  [0, 1, 1],
+  [1, 2, 4],
+  [2, 4, 16],
+  [3, 8, 64],
+  [4, 16, 256],
+  [5, 32, 1024],
+  [10, 1024, 1048576],
+  [15, 32768, 1073741824],
+  [18, 262144, 68719476736],
+  [20, 1048576, 1099511627776],
+];
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -250,6 +273,7 @@ export const MapLayersPage: React.FC<Props> = ({
   onExportTopoJson,
   onCacheOffline,
   onClearOfflineCache,
+  onCompleteMbtiles,
   onZoomToLayer,
   onPickExtentOnMap,
 }) => {
@@ -267,6 +291,10 @@ export const MapLayersPage: React.FC<Props> = ({
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<MapDataset | null>(null);
   const [importError, setImportError] = useState('');
+  // MBTiles "Complete Missing Tiles" state
+  const [completingId, setCompletingId] = useState<string | null>(null);
+  const [completeError, setCompleteError] = useState('');
+  const mbtilesInputRef = React.useRef<HTMLInputElement>(null);
 
   // Download Extent state
   const [dlName, setDlName] = useState('Europe_Mediterranean_Hybrid');
@@ -459,20 +487,50 @@ export const MapLayersPage: React.FC<Props> = ({
 
   const selectedProviderMeta = PROVIDERS.find((p) => p.id === provider) || PROVIDERS[0];
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, overrideContent?: string) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setImporting(true);
     setImportError('');
     setImportResult(null);
     try {
-      const ds = await onImportLayer(file, importName || file.name.replace(/\.[^.]+$/, ''), importContent);
+      const content = overrideContent || importContent;
+      const ds = await onImportLayer(file, importName || file.name.replace(/\.[^.]+$/, ''), content);
       setImportResult(ds);
       setImportName('');
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Import failed');
     } finally {
       setImporting(false);
+      e.target.value = '';
+    }
+  };
+
+  // Special .mbtiles-only upload button: auto-classify content from the filename
+  // when the user has not picked a classification explicitly.
+  const detectMbtilesContent = (filename: string): string | undefined => {
+    const low = filename.toLowerCase();
+    if (/(^|[_\-\s])(sat|sats|satellite|imagery|aerial|hybrid|photo)/.test(low) || low.includes('imagery')) return 'satellite';
+    if (/(^|[_\-\s])(terrain|relief|topo|elev)/.test(low)) return 'terrain';
+    return undefined;
+  };
+
+  const handleMbtilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const detected = importContent === 'custom' ? detectMbtilesContent(file.name) : undefined;
+    await handleFileUpload(e, detected);
+  };
+
+  const handleCompleteTiles = async (ds: MapDataset) => {
+    setCompleteError('');
+    setCompletingId(ds.id);
+    try {
+      await onCompleteMbtiles(ds);
+    } catch (err) {
+      setCompleteError(err instanceof Error ? err.message : 'Completing missing tiles failed');
+    } finally {
+      setCompletingId(null);
     }
   };
 
@@ -510,6 +568,48 @@ export const MapLayersPage: React.FC<Props> = ({
       setDlSuccess(created);
     } catch (err) {
       setDlError(err instanceof Error ? err.message : 'Download failed');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  // Dedicated button: download every tile of the specified area from Google Satellite
+  // into the fixed file 02_Satellite_Imagery.mbtiles (re-runs resume & fill gaps).
+  const handleDedicatedSatelliteDownload = async () => {
+    setDlError('');
+    setDlSuccess(null);
+    let parsedBoundary: Record<string, unknown> | null = null;
+    if (boundaryText.trim()) {
+      try {
+        parsedBoundary = JSON.parse(boundaryText);
+      } catch {
+        setDlError(lang === 'ar' ? 'يجب أن تكون الحدود المخصصة بصيغة GeoJSON صالحة.' : 'Custom geographic boundary must be valid GeoJSON.');
+        return;
+      }
+    }
+    setDownloading(true);
+    try {
+      const created = await onDownloadExtent({
+        name: '02_Satellite_Imagery',
+        provider: 'google_satellite',
+        layer_content: 'satellite',
+        custom_tile_url: '',
+        west,
+        south,
+        east,
+        north,
+        min_zoom: minZoom,
+        max_zoom: maxZoom,
+        tile_format: 'jpg',
+        custom_boundary: parsedBoundary,
+        imagery_date: imageryDate.trim(),
+        native_only: nativeOnly,
+        update_dataset_id: null,
+        exact_filename: true,
+      });
+      setDlSuccess(created);
+    } catch (err) {
+      setDlError(err instanceof Error ? err.message : 'Satellite download failed');
     } finally {
       setDownloading(false);
     }
@@ -847,6 +947,11 @@ export const MapLayersPage: React.FC<Props> = ({
 
       {subTab === 'layers' && (
         <Card title={t('registeredLayersTitle')} subtitle={t('registeredLayersSub')}>
+          {completeError && (
+            <div className="m-4 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" /> {completeError}
+            </div>
+          )}
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {datasets.map((ds) => (
               <div key={ds.id} className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
@@ -858,6 +963,9 @@ export const MapLayersPage: React.FC<Props> = ({
                     <Badge tone={ds.is_active ? 'emerald' : 'slate'}>{ds.is_active ? t('visibleOnMap') : t('hiddenOnMap')}</Badge>
                     {ds.coverage?.crs && <Badge tone="slate">{ds.coverage.crs}</Badge>}
                     {ds.coverage?.tms_ordering && <Badge tone="slate">TMS</Badge>}
+                    {ds.format === 'mbtiles' && (ds.coverage?.missing_tiles ?? 0) > 0 && (
+                      <Badge tone="amber">{ds.coverage.missing_tiles} {t('missingTilesWord')}</Badge>
+                    )}
                     {(ds.offline_cached_tiles ?? 0) > 0 && (
                       <Badge tone="emerald">{t('storedOfflineBrowser')} ({ds.offline_cached_tiles})</Badge>
                     )}
@@ -902,6 +1010,19 @@ export const MapLayersPage: React.FC<Props> = ({
                   <Button size="sm" variant="secondary" icon={<Download className="w-3.5 h-3.5" />} onClick={() => onDownloadDatasetFile(ds)}>
                     {t('download')}
                   </Button>
+                  {ds.format === 'mbtiles' && ds.coverage?.tile_format !== 'pbf' && ds.coverage?.tile_format !== 'mvt' && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={<RefreshCw className="w-3.5 h-3.5" />}
+                      loading={completingId === ds.id}
+                      disabled={completingId !== null && completingId !== ds.id}
+                      title={t('completeTilesHint')}
+                      onClick={() => handleCompleteTiles(ds)}
+                    >
+                      {completingId === ds.id ? t('completeTilesBusy') : t('completeTilesBtn')}
+                    </Button>
+                  )}
                   {ds.format !== 'mbtiles' && ds.format !== 'pmtiles' && (
                     <Button size="sm" variant="ghost" onClick={() => onExportTopoJson(ds)}>
                       TopoJSON
@@ -939,6 +1060,26 @@ export const MapLayersPage: React.FC<Props> = ({
                   <option value="terrain">{lang === 'ar' ? 'التضاريس والطوبوغرافيا (MBTiles)' : 'Terrain & Topography (MBTiles)'}</option>
                 </select>
               </div>
+            </div>
+
+            {/* Special MBTiles-only upload button (raster SQLite packages: EPSG:3857 · TMS · PNG/JPEG) */}
+            <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-violet-50/60 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-900">
+              <Button
+                variant="primary"
+                loading={importing}
+                icon={<Database className="w-4 h-4" />}
+                onClick={() => mbtilesInputRef.current?.click()}
+              >
+                {t('uploadMbtilesBtn')}
+              </Button>
+              <span className="text-xs text-violet-800 dark:text-violet-300">{t('uploadMbtilesHint')}</span>
+              <input
+                ref={mbtilesInputRef}
+                type="file"
+                accept=".mbtiles"
+                onChange={handleMbtilesUpload}
+                className="hidden"
+              />
             </div>
 
             <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-8 hover:border-blue-500 transition cursor-pointer bg-slate-50/50 dark:bg-slate-800/30">
@@ -1585,6 +1726,73 @@ export const MapLayersPage: React.FC<Props> = ({
                 )}
               </div>
             )}
+
+            {/* DEDICATED SATELLITE DOWNLOAD → fixed file 02_Satellite_Imagery.mbtiles */}
+            <div className="p-4 rounded-xl border-2 border-emerald-300 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Satellite className="w-4 h-4 text-emerald-700 dark:text-emerald-300" />
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">
+                    {t('satPackTitle')}
+                  </h4>
+                </div>
+                <Badge tone="emerald">Google · EPSG:3857 · TMS · JPEG</Badge>
+              </div>
+              <p className="text-xs text-emerald-800 dark:text-emerald-300">{t('satPackSub')}</p>
+
+              <div className="text-xs text-slate-700 dark:text-slate-200">
+                {estimate ? (
+                  <>
+                    z{minZoom} → z{maxZoom}:{' '}
+                    <strong className="font-mono-tabular">{estimate.tile_count.toLocaleString()}</strong> {t('tilesWord')} · ~{' '}
+                    <strong className="font-mono-tabular">{formatBytes(estimate.estimated_bytes)}</strong>
+                    {estimate.tile_count > 100000 && (
+                      <span className="ml-2 font-semibold text-amber-700 dark:text-amber-300">⚠ {t('satPackWarn')}</span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-slate-500">{t('satPackEstimating')}</span>
+                )}
+              </div>
+
+              {/* Tile pyramid reference (full world) */}
+              <div className="overflow-x-auto">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">{t('satPackPyramid')}</div>
+                <table className="text-[11px] font-mono-tabular">
+                  <thead>
+                    <tr className="text-slate-500 text-left">
+                      <th className="pr-6 py-0.5 font-semibold">{t('satPackZoomCol')}</th>
+                      <th className="pr-6 py-0.5 font-semibold">{t('satPackAcrossCol')}</th>
+                      <th className="py-0.5 font-semibold">{t('satPackTotalCol')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {SAT_PYRAMID_ROWS.map(([z, across, total]) => (
+                      <tr key={z} className="border-t border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
+                        <td className="pr-6 py-0.5">z{z}</td>
+                        <td className="pr-6 py-0.5">{across.toLocaleString()}</td>
+                        <td className="py-0.5">{total.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <Button
+                  variant="primary"
+                  loading={downloading}
+                  disabled={zoomInvalid || (!!estimate && !estimate.within_limit)}
+                  icon={<Satellite className="w-4 h-4" />}
+                  onClick={handleDedicatedSatelliteDownload}
+                >
+                  {downloading ? t('satPackBusy') : t('satPackBtn')}
+                </Button>
+                <span className="text-[11px] font-mono-tabular text-slate-600 dark:text-slate-400 break-all">
+                  {t('satPackSavesTo')}: {saveDir}/02_Satellite_Imagery.mbtiles
+                </span>
+              </div>
+            </div>
 
             {dlError && (
               <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 text-xs text-rose-700 dark:text-rose-300">

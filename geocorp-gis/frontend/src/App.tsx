@@ -1155,7 +1155,12 @@ export function App() {
                   const cached = await cacheTilesForDataset(finalDataset, session);
                   finalDataset.offline_cached_tiles = cached;
                 }
-                showToast(`Download complete! Saved to ${finalDataset.coverage?.save_path || started.save_path}`);
+                const missingNow = finalDataset.coverage?.missing_tiles ?? 0;
+                showToast(
+                  missingNow > 0
+                    ? `Download finished with ${missingNow} missing tiles — run "Complete Missing Tiles" to fill the gaps. Saved to ${finalDataset.coverage?.save_path || started.save_path}`
+                    : `Download complete! Saved to ${finalDataset.coverage?.save_path || started.save_path}`
+                );
                 return finalDataset;
               }}
               onGenerateHybridSuite={async (payload) => {
@@ -1229,7 +1234,12 @@ export function App() {
                         await cacheTilesForDataset(ds, session).catch(() => {});
                       }
                     }
-                    showToast(`Hybrid Suite generated (${(job.datasets || []).length} layers) in ${job.save_path}`);
+                    const suiteMissing = (job.datasets || []).reduce((n, d) => n + (d.coverage?.missing_tiles ?? 0), 0);
+                    showToast(
+                      suiteMissing > 0
+                        ? `Hybrid Suite generated (${(job.datasets || []).length} layers) with ${suiteMissing} missing tiles — run "Complete Missing Tiles" to fill the gaps. Saved in ${job.save_path}`
+                        : `Hybrid Suite generated (${(job.datasets || []).length} layers) in ${job.save_path}`
+                    );
                     break;
                   }
                 }
@@ -1441,6 +1451,96 @@ export function App() {
                 await offlineStore.clearDatasetTiles(ds.id);
                 setMapDatasets((p) => p.map((d) => (d.id === ds.id ? { ...d, offline_cached_tiles: 0 } : d)));
                 showToast(`Cleared browser offline tile cache for "${ds.name}"`);
+              }}
+              onCompleteMbtiles={async (ds) => {
+                type RepairReport = {
+                  expected: number;
+                  present_before: number;
+                  missing_before: number;
+                  filled: number;
+                  still_missing: number;
+                  tile_count: number;
+                };
+                const started = await apiFetch<{
+                  job_id: string;
+                  status: 'running' | 'paused' | 'cancelled' | 'completed' | 'failed';
+                  total_tiles: number;
+                  save_path: string;
+                  repair_report?: RepairReport;
+                }>('/map-datasets/complete-mbtiles', session, {
+                  method: 'POST',
+                  body: JSON.stringify({ dataset_id: ds.id }),
+                });
+
+                setDownloadProgress({
+                  jobId: started.job_id,
+                  label: `${ds.name} — Complete Missing Tiles`,
+                  savePath: started.save_path,
+                  percent: 0,
+                  downloadedBytes: 0,
+                  completedTiles: 0,
+                  totalTiles: started.total_tiles,
+                  currentZoom: ds.coverage?.minzoom,
+                  minZoom: ds.coverage?.minzoom,
+                  maxZoom: ds.coverage?.maxzoom,
+                  elapsedSeconds: 0,
+                  etaSeconds: null,
+                  status: 'running',
+                });
+
+                let report = started.repair_report;
+                while (true) {
+                  await new Promise((r) => setTimeout(r, 350));
+                  const job = await apiFetch<{
+                    status: 'running' | 'paused' | 'cancelled' | 'completed' | 'failed';
+                    percent: number;
+                    downloaded_bytes: number;
+                    completed_tiles: number;
+                    total_tiles: number;
+                    elapsed_seconds: number;
+                    eta_seconds: number | null;
+                    error: string | null;
+                    repair_report?: RepairReport;
+                  }>(`/map-datasets/download-jobs/${started.job_id}`, session);
+                  setDownloadProgress((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          percent: job.percent,
+                          downloadedBytes: job.downloaded_bytes,
+                          completedTiles: job.completed_tiles,
+                          totalTiles: job.total_tiles,
+                          elapsedSeconds: job.elapsed_seconds,
+                          etaSeconds: job.eta_seconds,
+                          status: job.status,
+                          error: job.error,
+                        }
+                      : prev
+                  );
+                  if (job.status === 'failed' || job.status === 'cancelled') {
+                    setDownloadProgress(null);
+                    throw new Error(job.error || `Tile completion ${job.status}`);
+                  }
+                  if (job.status === 'completed') {
+                    report = job.repair_report ?? report;
+                    break;
+                  }
+                }
+
+                const fresh = await apiFetch<MapDataset[]>('/map-datasets', session);
+                setMapDatasets(fresh);
+                await offlineStore.saveMapDatasets(fresh);
+                setDownloadProgress(null);
+                const r = report;
+                if (r) {
+                  showToast(
+                    r.missing_before === 0
+                      ? `"${ds.name}" is already complete — ${r.tile_count} tiles verified`
+                      : `Filled ${r.filled} of ${r.missing_before} missing tiles — ${r.still_missing} still missing (${r.tile_count} total tiles)`
+                  );
+                  return r;
+                }
+                return { expected: 0, present_before: 0, missing_before: 0, filled: 0, still_missing: 0, tile_count: 0 };
               }}
               onZoomToLayer={(ds) => {
                 if (ds.coverage?.bounds && ds.coverage.bounds.length === 4) {

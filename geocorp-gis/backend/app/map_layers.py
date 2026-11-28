@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import random
 import shutil
 import sqlite3
 import tempfile
@@ -582,6 +583,88 @@ def _is_valid_remote_tile(provider: str, raw: bytes) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Optimized tile fetching: retries + exponential backoff + Google host rotation
+# ---------------------------------------------------------------------------
+GOOGLE_TILE_HOSTS = ("mt0.google.com", "mt1.google.com", "mt2.google.com", "mt3.google.com")
+
+
+def _reencode_tile_bytes(tile_bytes: bytes, fmt: str) -> bytes:
+    """Normalize a tile image to the requested MBTiles format (jpg/png)."""
+    try:
+        img = Image.open(io.BytesIO(tile_bytes))
+        if fmt == "jpg" and img.mode != "RGB":
+            img = img.convert("RGB")
+        elif fmt == "png" and img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA")
+        out_buf = io.BytesIO()
+        img.save(out_buf, format="JPEG" if fmt == "jpg" else "PNG")
+        return out_buf.getvalue()
+    except Exception:
+        return tile_bytes
+
+
+def _build_tile_url(
+    provider: str,
+    z: int,
+    x: int,
+    y_xyz: int,
+    imagery_date: str = "",
+    custom_tpl: str = "",
+    host_idx: int = 0,
+) -> str:
+    if provider == "custom_xyz":
+        tpl = (custom_tpl or "").strip()
+        if not tpl:
+            return ""
+        return tpl.replace("{z}", str(z)).replace("{x}", str(x)).replace("{y}", str(y_xyz))
+    url = build_provider_tile_url(provider, z, x, y_xyz, imagery_date) or PROVIDER_TILE_URLS.get(provider, "")
+    if url and "google.com" in url:
+        # Rotate mt0..mt3 so concurrent downloads do not hammer a single Google tile host
+        target = GOOGLE_TILE_HOSTS[host_idx % len(GOOGLE_TILE_HOSTS)]
+        for host in GOOGLE_TILE_HOSTS:
+            if host in url:
+                url = url.replace(host, target)
+                break
+    return url
+
+
+def _fetch_remote_tile(
+    provider: str,
+    z: int,
+    x: int,
+    y_xyz: int,
+    imagery_date: str = "",
+    custom_tpl: str = "",
+    attempts: int = 3,
+) -> bytes | None:
+    """Fetch a single XYZ tile with retry, exponential backoff and jitter.
+
+    Returns validated raw image bytes, or None when every attempt failed.
+    """
+    if provider == "custom_xyz" and not (custom_tpl or "").strip():
+        return None
+    attempts = max(1, attempts)
+    for attempt in range(attempts):
+        url = _build_tile_url(provider, z, x, y_xyz, imagery_date, custom_tpl, host_idx=attempt + x + y_xyz + z)
+        if not url:
+            return None
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "GeoCorpGIS/5.0", "Accept": "image/*,*/*;q=0.8"},
+            )
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                raw = resp.read()
+                if resp.status == 200 and _is_valid_remote_tile(provider, raw):
+                    return raw
+        except Exception:
+            pass
+        if attempt < attempts - 1:
+            time.sleep(min(4.0, 0.4 * (2 ** attempt)) + random.random() * 0.25)
+    return None
+
+
 class ExtentEstimateReq(BaseModel):
     west: float
     south: float
@@ -607,6 +690,7 @@ class DownloadExtentReq(BaseModel):
     imagery_date: str = ""
     native_only: bool = False
     update_dataset_id: str | None = None
+    exact_filename: bool = False  # save as exactly {name}.mbtiles (resume into the same file on re-run)
     layer_role: str = ""
     z_index: int = 100
     opacity: float = 1.0
@@ -1587,50 +1671,59 @@ def _execute_extent_download(
         duplicate_skipped = 0
         completed = 0
         downloaded_bytes = 0
+        repaired_tiles = 0
+        expected_tiles = sum(len(v) for v in tiles_by_zoom.values())
+        # Tiles whose live fetch failed are deferred to the repair phase below
+        pending_retry: list[tuple[int, int, int]] = []
 
-        def _fetch_one(item: tuple[int, int, int]) -> tuple[int, int, int, bytes | None, bool, bool]:
+        def _insert_tile(tz: int, x: int, y_xyz: int, tile_bytes: bytes) -> None:
+            tms_y = _xyz_to_tms_y(tz, y_xyz)
+            mb_conn.execute(
+                "INSERT OR IGNORE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
+                (tz, x, tms_y, sqlite3.Binary(tile_bytes)),
+            )
+
+        def _apply_fallback_policy(tz: int, x: int, y_xyz: int) -> bytes | None:
+            """Last resort for tiles the provider never served: parent upscale or procedural placeholder."""
+            nonlocal upscaled_from_parent, rendered_fallback
+            if body.native_only:
+                return None
+            upscaled = _upscale_from_parent_tile(mb_conn, tz, x, y_xyz, fmt)
+            if upscaled:
+                upscaled_from_parent += 1
+                return upscaled
+            rendered_fallback += 1
+            return _render_fallback_raster_tile(body.provider, tz, x, y_xyz, fmt)
+
+        def _fetch_one(item: tuple[int, int, int]) -> tuple[int, int, int, bytes | None, bool, bool, bool]:
+            """Returns (z, x, y, tile_bytes, was_live, was_dup, needs_retry)."""
             z, x, y_xyz = item
             tms_y = _xyz_to_tms_y(z, y_xyz)
             if (z, x, tms_y) in existing_keys:
-                return z, x, y_xyz, None, False, True
+                return z, x, y_xyz, None, False, True, False
 
-            tile_bytes = None
-            was_live = False
             if body.provider == "terrarium_hillshade":
                 raw_hs = render_terrarium_hillshade_tile(z, x, y_xyz)
                 if raw_hs:
-                    tile_bytes = raw_hs
-                    was_live = True
-            elif body.provider != "geocorp_offline":
-                if body.provider == "custom_xyz" and url_tpl:
-                    tile_url = url_tpl.replace("{z}", str(z)).replace("{x}", str(x)).replace("{y}", str(y_xyz))
-                else:
-                    tile_url = build_provider_tile_url(body.provider, z, x, y_xyz, body.imagery_date) or (
-                        url_tpl.replace("{z}", str(z)).replace("{x}", str(x)).replace("{y}", str(y_xyz)) if url_tpl else ""
-                    )
-                if tile_url:
-                    try:
-                        req = urllib.request.Request(tile_url, headers={"User-Agent": "GeoCorpGIS/5.0"})
-                        with urllib.request.urlopen(req, timeout=3.5) as resp:
-                            raw = resp.read()
-                            if resp.status == 200 and _is_valid_remote_tile(body.provider, raw):
-                                tile_bytes = raw
-                                was_live = True
-                    except Exception:
-                        tile_bytes = None
-            if tile_bytes and body.provider != "terrarium_hillshade":
-                try:
-                    img = Image.open(io.BytesIO(tile_bytes))
-                    if fmt == "jpg" and img.mode != "RGB":
-                        img = img.convert("RGB")
-                    elif fmt == "png" and img.mode not in ("RGB", "RGBA"):
-                        img = img.convert("RGBA")
-                    out_buf = io.BytesIO()
-                    img.save(out_buf, format="JPEG" if fmt == "jpg" else "PNG")
-                    tile_bytes = out_buf.getvalue()
-                except Exception:
-                    pass
-            return z, x, y_xyz, tile_bytes, was_live, False
+                    return z, x, y_xyz, raw_hs, True, False, False
+                return z, x, y_xyz, None, False, False, True
+
+            if body.provider == "geocorp_offline":
+                # Procedural offline raster — no network involved; fallback policy applies directly
+                return z, x, y_xyz, None, False, False, False
+
+            raw = _fetch_remote_tile(
+                body.provider,
+                z,
+                x,
+                y_xyz,
+                imagery_date=body.imagery_date or "",
+                custom_tpl=body.custom_tile_url if body.provider == "custom_xyz" else "",
+                attempts=2,
+            )
+            if raw:
+                return z, x, y_xyz, raw, True, False, False
+            return z, x, y_xyz, None, False, False, True
 
         with ThreadPoolExecutor(max_workers=16) as pool:
             for z in sorted(tiles_by_zoom.keys()):
@@ -1646,7 +1739,7 @@ def _execute_extent_download(
                         raise InterruptedError("Download cancelled by user")
 
                     chunk = z_tiles[start_i:start_i + chunk_size]
-                    for tz, x, y_xyz, tile_bytes, was_live, was_dup in pool.map(_fetch_one, chunk):
+                    for tz, x, y_xyz, tile_bytes, was_live, was_dup, needs_retry in pool.map(_fetch_one, chunk):
                         if was_dup:
                             duplicate_skipped += 1
                             completed += 1
@@ -1655,37 +1748,96 @@ def _execute_extent_download(
                                 progress_cb(completed, downloaded_bytes, tz, z_completed, len(z_tiles))
                             continue
 
+                        if needs_retry:
+                            # Defer to the multi-round repair phase so no tile is silently dropped
+                            pending_retry.append((tz, x, y_xyz))
+                            continue
+
                         if was_live and tile_bytes:
                             fetched_live += 1
-                        elif not body.native_only:
-                            upscaled = _upscale_from_parent_tile(mb_conn, tz, x, y_xyz, fmt)
-                            if upscaled:
-                                tile_bytes = upscaled
-                                upscaled_from_parent += 1
-                            else:
-                                tile_bytes = _render_fallback_raster_tile(body.provider, tz, x, y_xyz, fmt)
-                                rendered_fallback += 1
+                            if body.provider != "terrarium_hillshade":
+                                tile_bytes = _reencode_tile_bytes(tile_bytes, fmt)
                         else:
-                            completed += 1
-                            z_completed += 1
-                            if progress_cb:
-                                progress_cb(completed, downloaded_bytes, tz, z_completed, len(z_tiles))
-                            continue
+                            tile_bytes = _apply_fallback_policy(tz, x, y_xyz)
+                            if tile_bytes is None:
+                                completed += 1
+                                z_completed += 1
+                                if progress_cb:
+                                    progress_cb(completed, downloaded_bytes, tz, z_completed, len(z_tiles))
+                                continue
 
                         completed += 1
                         z_completed += 1
                         downloaded_bytes += len(tile_bytes)
-                        tms_y = _xyz_to_tms_y(tz, y_xyz)
-                        mb_conn.execute(
-                            "INSERT OR IGNORE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
-                            (tz, x, tms_y, sqlite3.Binary(tile_bytes)),
-                        )
+                        _insert_tile(tz, x, y_xyz, tile_bytes)
                         if completed % 250 == 0:
                             mb_conn.commit()
                         if progress_cb:
                             progress_cb(completed, downloaded_bytes, tz, z_completed, len(z_tiles))
                 mb_conn.commit()
+
+            # ------------------------------------------------------------------
+            # Repair phase: re-fetch every failed tile in multiple rounds with
+            # backoff until the pyramid is complete (nothing silently missing).
+            # ------------------------------------------------------------------
+            max_repair_rounds = 3
+            still_pending = pending_retry
+            for rnd in range(max_repair_rounds):
+                if not still_pending:
+                    break
+                while control_state and control_state.get("paused") and not control_state.get("cancelled"):
+                    time.sleep(0.25)
+                if control_state and control_state.get("cancelled"):
+                    mb_conn.commit()
+                    raise InterruptedError("Download cancelled by user")
+
+                def _retry_one(item: tuple[int, int, int]) -> tuple[int, int, int, bytes | None]:
+                    tz, x, y_xyz = item
+                    raw = _fetch_remote_tile(
+                        body.provider,
+                        tz,
+                        x,
+                        y_xyz,
+                        imagery_date=body.imagery_date or "",
+                        custom_tpl=body.custom_tile_url if body.provider == "custom_xyz" else "",
+                        attempts=2,
+                    )
+                    return tz, x, y_xyz, raw
+
+                round_failed: list[tuple[int, int, int]] = []
+                for tz, x, y_xyz, raw in pool.map(_retry_one, still_pending):
+                    if raw:
+                        if body.provider != "terrarium_hillshade":
+                            raw = _reencode_tile_bytes(raw, fmt)
+                        fetched_live += 1
+                        repaired_tiles += 1
+                        completed += 1
+                        downloaded_bytes += len(raw)
+                        _insert_tile(tz, x, y_xyz, raw)
+                        if completed % 250 == 0:
+                            mb_conn.commit()
+                    else:
+                        round_failed.append((tz, x, y_xyz))
+                    if progress_cb:
+                        progress_cb(completed, downloaded_bytes, body.max_zoom, completed, expected_tiles)
+                mb_conn.commit()
+                still_pending = round_failed
+                if still_pending and rnd < max_repair_rounds - 1:
+                    time.sleep(0.75 * (rnd + 1))
+
+            # Tiles the provider never served after all repair rounds: upscale or placeholder
+            # (native-only mode intentionally leaves them absent so gaps stay visible).
+            for tz, x, y_xyz in still_pending:
+                tile_bytes = _apply_fallback_policy(tz, x, y_xyz)
+                if tile_bytes is None:
+                    continue
+                completed += 1
+                downloaded_bytes += len(tile_bytes)
+                _insert_tile(tz, x, y_xyz, tile_bytes)
+            mb_conn.commit()
+
         actual_tile_count = mb_conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+        missing_tiles = max(0, expected_tiles - actual_tile_count)
     finally:
         mb_conn.close()
 
@@ -1707,6 +1859,9 @@ def _execute_extent_download(
         "z_index": body.z_index,
         "opacity": body.opacity,
         "tile_count": actual_tile_count,
+        "expected_tiles": expected_tiles,
+        "missing_tiles": missing_tiles,
+        "repaired_tiles": repaired_tiles,
         "fetched_live": fetched_live,
         "duplicate_skipped": duplicate_skipped,
         "upscaled_from_parent": upscaled_from_parent,
@@ -1773,6 +1928,33 @@ def _persist_job(job: dict, job_type: str = "extent_download", payload: dict | N
         pass
 
 
+def _sanitize_pack_name(name: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (name or "").strip()) or "Offline_Map_Pack"
+
+
+def _resolve_download_target(body: "DownloadExtentReq", save_dir: str) -> tuple[str, str]:
+    """Resolve (dataset_id, target_mbtiles_path) for an extent download.
+
+    With ``exact_filename=True`` the file name is fixed (e.g. 02_Satellite_Imagery.mbtiles),
+    so repeated runs resume into the same file and fill any missing tiles; the dataset id
+    is deterministic so the registered layer is updated instead of duplicated.
+    """
+    if body.update_dataset_id:
+        ds_id = body.update_dataset_id
+        existing_path = _resolve_mbtiles_path(ds_id)
+        if existing_path and os.path.exists(existing_path):
+            return ds_id, existing_path
+        if body.exact_filename:
+            return ds_id, os.path.join(save_dir, f"{_sanitize_pack_name(body.name)}.mbtiles")
+        return ds_id, _unique_target_path(save_dir, body.name or "Offline_Map_Pack", "mbtiles")
+    if body.exact_filename:
+        base = _sanitize_pack_name(body.name)
+        ds_id = f"ds-{uuid.uuid5(uuid.NAMESPACE_URL, f'geocorp-exact:{base}')}"
+        return ds_id, os.path.join(save_dir, f"{base}.mbtiles")
+    ds_id = f"ds-{uuid.uuid4().hex[:10]}"
+    return ds_id, _unique_target_path(save_dir, body.name or "Offline_Map_Pack", "mbtiles")
+
+
 @router.post("/map-datasets/download-jobs")
 def start_download_job(body: DownloadExtentReq, ctx: dict = Depends(get_auth_context)):
     require_perm(ctx, "maps.download")
@@ -1797,9 +1979,7 @@ def start_download_job(body: DownloadExtentReq, ctx: dict = Depends(get_auth_con
     if total_tiles * 14000 > free_bytes:
         raise HTTPException(status_code=507, detail=f"Estimated download size ({(total_tiles * 14000) / 1e9:.2f} GB) exceeds free disk space ({free_bytes / 1e9:.2f} GB)")
 
-    ds_id = body.update_dataset_id or f"ds-{uuid.uuid4().hex[:10]}"
-    existing_path = _resolve_mbtiles_path(ds_id) if body.update_dataset_id else None
-    target_path = existing_path if (existing_path and os.path.exists(existing_path)) else _unique_target_path(save_dir, body.name or "Offline_Map_Pack", "mbtiles")
+    ds_id, target_path = _resolve_download_target(body, save_dir)
     job_id = f"job-{uuid.uuid4().hex[:10]}"
     started_at = time.monotonic()
 
@@ -1872,6 +2052,12 @@ def start_download_job(body: DownloadExtentReq, ctx: dict = Depends(get_auth_con
                     zl["completed"] = zl["total"]
                     zl["status"] = "done"
                 job["dataset"] = ds
+                job["repair"] = {
+                    "expected_tiles": ds["coverage"].get("expected_tiles"),
+                    "missing_tiles": ds["coverage"].get("missing_tiles", 0),
+                    "repaired_tiles": ds["coverage"].get("repaired_tiles", 0),
+                    "placeholder_tiles": ds["coverage"].get("rendered_fallback", 0),
+                }
                 _persist_job(job, "extent_download")
         except InterruptedError as exc:
             with DOWNLOAD_JOBS_LOCK:
@@ -1969,10 +2155,265 @@ def download_extent_to_mbtiles(body: DownloadExtentReq, ctx: dict = Depends(get_
             raise HTTPException(status_code=422, detail=f"Invalid custom boundary CRS/geometry: {e}")
 
     tiles_by_zoom = _enumerate_xyz_tiles_by_zoom(west, south, east, north, body.min_zoom, body.max_zoom, body.custom_boundary)
-    ds_id = body.update_dataset_id or f"ds-{uuid.uuid4().hex[:10]}"
-    existing_path = _resolve_mbtiles_path(ds_id) if body.update_dataset_id else None
-    target_path = existing_path if (existing_path and os.path.exists(existing_path)) else _unique_target_path(get_save_dir(), body.name or "Offline_Map_Pack", "mbtiles")
+    ds_id, target_path = _resolve_download_target(body, get_save_dir())
     return _execute_extent_download(body, ctx, target_path, ds_id, tiles_by_zoom)
+
+
+class CompleteMbtilesReq(BaseModel):
+    dataset_id: str
+    provider: str = ""  # optional override for imported files without a recorded provider
+    custom_tile_url: str = ""
+    imagery_date: str = ""
+    max_rounds: int = 3
+
+
+def _finalize_complete_mbtiles(dataset_id: str, ctx: dict, mbtiles_path: str, coverage: dict, report: dict) -> dict:
+    """Persist refreshed coverage/size after a complete-missing-tiles pass."""
+    size_bytes = os.path.getsize(mbtiles_path)
+    cov = dict(coverage)
+    cov.update({
+        "tile_count": report["tile_count"],
+        "missing_tiles": report["still_missing"],
+        "expected_tiles": report["expected"],
+        "repaired_tiles": (cov.get("repaired_tiles") or 0) + report["filled"],
+        "last_complete_pass": now_iso(),
+        "save_path": mbtiles_path,
+        "mbtiles_file": os.path.basename(mbtiles_path),
+    })
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE map_datasets SET size_bytes = ?, coverage_json = ? WHERE id = ? AND organization_id = ?",
+            (size_bytes, json.dumps(cov), dataset_id, ctx["org_id"]),
+        )
+        write_audit(conn, ctx["org_id"], ctx["user_id"], ctx["email"], "map.complete_mbtiles", "map_dataset", dataset_id, report)
+    return cov
+
+
+def _dataset_out(row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "format": row["format"],
+        "size_bytes": row["size_bytes"],
+        "is_active": bool(row["is_active"]),
+        "coverage": json.loads(row["coverage_json"] or "{}"),
+        "geojson_data": json.loads(row["geojson_data"] or "{}"),
+    }
+
+
+@router.post("/map-datasets/complete-mbtiles")
+def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_auth_context)):
+    """Verify an existing raster MBTiles against its bounds/zoom pyramid and
+    download every tile that is missing (multi-round retry with backoff)."""
+    require_perm(ctx, "maps.download")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM map_datasets WHERE id = ? AND organization_id = ?",
+            (body.dataset_id, ctx["org_id"]),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Map dataset not found")
+    coverage = json.loads(row["coverage_json"] or "{}")
+    boundary = json.loads(row["geojson_data"] or "{}")
+    tile_format = str(coverage.get("tile_format") or "").lower()
+    if coverage.get("mbtiles_kind") == "vector_mvt" or tile_format in ("pbf", "mvt"):
+        raise HTTPException(status_code=422, detail="Complete-missing-tiles applies to raster MBTiles (PNG/JPEG) only")
+
+    mbtiles_path = coverage.get("save_path") or _resolve_mbtiles_path(body.dataset_id)
+    if not mbtiles_path or not os.path.exists(mbtiles_path):
+        raise HTTPException(status_code=404, detail="MBTiles file not found on server")
+    mbtiles_path = os.path.abspath(mbtiles_path)
+
+    try:
+        west, south, east, north = [float(v) for v in coverage.get("bounds", [])[:4]]
+        min_zoom = int(coverage.get("minzoom", 0))
+        max_zoom = int(coverage.get("maxzoom", 18))
+    except Exception:
+        raise HTTPException(status_code=422, detail="Dataset coverage is missing bounds/zoom metadata required to verify tiles")
+    if min_zoom < 0 or max_zoom > 22 or min_zoom > max_zoom:
+        raise HTTPException(status_code=422, detail="Invalid zoom range in dataset coverage")
+
+    fmt = "jpg" if tile_format in ("jpg", "jpeg") else "png"
+    provider = (body.provider or coverage.get("provider") or "").strip()
+    custom_tpl = (body.custom_tile_url or "").strip()
+    if not provider and custom_tpl:
+        provider = "custom_xyz"
+    if not provider:
+        # Imported files carry no provider — infer a Google layer from the content
+        # class (default: Google Satellite imagery, per the standard offline pack).
+        lc = str(coverage.get("layer_content") or "").lower()
+        provider = {
+            "terrain": "google_terrain",
+            "roadmap": "google_roadmap",
+            "hybrid": "google_hybrid",
+            "bathymetry": "esri_ocean",
+        }.get(lc, "google_satellite")
+
+    tiles_by_zoom = _enumerate_xyz_tiles_by_zoom(west, south, east, north, min_zoom, max_zoom, boundary or None)
+    expected_tiles = sum(len(v) for v in tiles_by_zoom.values())
+
+    try:
+        mb_conn = sqlite3.connect(mbtiles_path)
+        existing = set(mb_conn.execute("SELECT zoom_level, tile_column, tile_row FROM tiles").fetchall())
+        mb_conn.close()
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Cannot read MBTiles file: {e}")
+
+    missing: list[tuple[int, int, int]] = []
+    for z, z_tiles in tiles_by_zoom.items():
+        for _z, tx, ty_xyz in z_tiles:
+            if (z, tx, _xyz_to_tms_y(z, ty_xyz)) not in existing:
+                missing.append((z, tx, ty_xyz))
+
+    report = {
+        "expected": expected_tiles,
+        "present_before": expected_tiles - len(missing),
+        "missing_before": len(missing),
+        "filled": 0,
+        "still_missing": len(missing),
+        "tile_count": len(existing),
+        "provider": provider,
+    }
+
+    job_id = f"job-complete-{uuid.uuid4().hex[:8]}"
+    started_at = time.monotonic()
+    control_state = {"paused": False, "cancelled": False}
+    with DOWNLOAD_JOBS_LOCK:
+        DOWNLOAD_JOBS[job_id] = {
+            "job_id": job_id,
+            "dataset_id": body.dataset_id,
+            "org_id": ctx["org_id"],
+            "status": "running" if missing else "completed",
+            "save_path": mbtiles_path,
+            "total_tiles": max(1, len(missing)),
+            "completed_tiles": 0,
+            "downloaded_bytes": 0,
+            "percent": 0.0 if missing else 100.0,
+            "elapsed_seconds": 0.0,
+            "eta_seconds": None,
+            "bytes_per_sec": 0.0,
+            "current_zoom": min_zoom,
+            "min_zoom": min_zoom,
+            "max_zoom": max_zoom,
+            "zoom_layers": [],
+            "dataset": None,
+            "repair_report": report,
+            "error": None,
+            "_control": control_state,
+        }
+        _persist_job(DOWNLOAD_JOBS[job_id], "complete_mbtiles", body.model_dump())
+
+    if not missing:
+        # Everything already present — refresh coverage stats and finish immediately.
+        cov = _finalize_complete_mbtiles(body.dataset_id, ctx, mbtiles_path, coverage, report)
+        with get_conn() as conn:
+            row2 = conn.execute("SELECT * FROM map_datasets WHERE id = ? AND organization_id = ?", (body.dataset_id, ctx["org_id"])).fetchone()
+        with DOWNLOAD_JOBS_LOCK:
+            job = DOWNLOAD_JOBS[job_id]
+            job["dataset"] = _dataset_out(row2) if row2 else None
+            job["repair_report"] = report
+            _persist_job(job, "complete_mbtiles", body.model_dump())
+            return {k: v for k, v in job.items() if k != "_control"}
+
+    def _run():
+        filled = 0
+        bytes_acc = 0
+        try:
+            pending = list(missing)
+            mb_conn = sqlite3.connect(mbtiles_path)
+            try:
+                max_rounds = max(1, min(6, int(body.max_rounds)))
+                for rnd in range(max_rounds):
+                    if not pending:
+                        break
+                    while control_state.get("paused") and not control_state.get("cancelled"):
+                        time.sleep(0.25)
+                    if control_state.get("cancelled"):
+                        raise InterruptedError("Tile completion cancelled by user")
+
+                    def _retry_one(item: tuple[int, int, int]) -> tuple[int, int, int, bytes | None]:
+                        tz, tx, ty_xyz = item
+                        raw = _fetch_remote_tile(
+                            provider,
+                            tz,
+                            tx,
+                            ty_xyz,
+                            imagery_date=body.imagery_date or "",
+                            custom_tpl=custom_tpl,
+                            attempts=2,
+                        )
+                        return tz, tx, ty_xyz, raw
+
+                    round_failed: list[tuple[int, int, int]] = []
+                    with ThreadPoolExecutor(max_workers=16) as pool:
+                        for tz, tx, ty_xyz, raw in pool.map(_retry_one, pending):
+                            if raw:
+                                if provider != "terrarium_hillshade":
+                                    raw = _reencode_tile_bytes(raw, fmt)
+                                mb_conn.execute(
+                                    "INSERT OR IGNORE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)",
+                                    (tz, tx, _xyz_to_tms_y(tz, ty_xyz), sqlite3.Binary(raw)),
+                                )
+                                filled += 1
+                                bytes_acc += len(raw)
+                                if filled % 100 == 0:
+                                    mb_conn.commit()
+                            else:
+                                round_failed.append((tz, tx, ty_xyz))
+                    mb_conn.commit()
+                    pending = round_failed
+                    resolved = report["missing_before"] - len(pending)
+                    elapsed = max(0.05, time.monotonic() - started_at)
+                    rate = resolved / elapsed
+                    with DOWNLOAD_JOBS_LOCK:
+                        job = DOWNLOAD_JOBS[job_id]
+                        job["completed_tiles"] = resolved
+                        job["downloaded_bytes"] = bytes_acc
+                        job["percent"] = round((resolved / max(1, report["missing_before"])) * 100.0, 1)
+                        job["elapsed_seconds"] = round(elapsed, 1)
+                        job["eta_seconds"] = round((report["missing_before"] - resolved) / rate, 1) if rate > 0 else None
+                        job["bytes_per_sec"] = round(bytes_acc / elapsed, 1)
+                        job["current_zoom"] = max_zoom
+                    if pending and rnd < max_rounds - 1:
+                        time.sleep(0.75 * (rnd + 1))
+
+                actual = mb_conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+            finally:
+                mb_conn.close()
+
+            report["filled"] = filled
+            report["still_missing"] = len(pending)
+            report["tile_count"] = actual
+            _finalize_complete_mbtiles(body.dataset_id, ctx, mbtiles_path, coverage, report)
+            with get_conn() as conn:
+                row2 = conn.execute("SELECT * FROM map_datasets WHERE id = ? AND organization_id = ?", (body.dataset_id, ctx["org_id"])).fetchone()
+            with DOWNLOAD_JOBS_LOCK:
+                job = DOWNLOAD_JOBS[job_id]
+                job["status"] = "completed"
+                job["percent"] = 100.0
+                job["completed_tiles"] = report["missing_before"]
+                job["eta_seconds"] = 0.0
+                job["repair_report"] = report
+                job["dataset"] = _dataset_out(row2) if row2 else None
+                _persist_job(job, "complete_mbtiles", body.model_dump())
+        except InterruptedError as exc:
+            with DOWNLOAD_JOBS_LOCK:
+                job = DOWNLOAD_JOBS[job_id]
+                job["status"] = "cancelled"
+                job["error"] = str(exc)
+                job["repair_report"] = report
+                _persist_job(job, "complete_mbtiles", body.model_dump())
+        except Exception as exc:
+            with DOWNLOAD_JOBS_LOCK:
+                job = DOWNLOAD_JOBS[job_id]
+                job["status"] = "failed"
+                job["error"] = str(exc)
+                job["repair_report"] = report
+                _persist_job(job, "complete_mbtiles", body.model_dump())
+
+    threading.Thread(target=_run, daemon=True).start()
+    with DOWNLOAD_JOBS_LOCK:
+        return {k: v for k, v in DOWNLOAD_JOBS[job_id].items() if k != "_control"}
 
 
 @router.post("/map-datasets/import")
@@ -2708,6 +3149,13 @@ def generate_hybrid_suite(body: HybridSuiteReq, ctx: dict = Depends(get_auth_con
                 job["eta_seconds"] = 0.0
                 job["datasets"] = created_datasets
                 job["dataset"] = created_datasets[0] if created_datasets else None
+                raster_ds = [d for d in created_datasets if d.get("format") == "mbtiles"]
+                job["repair"] = {
+                    "expected_tiles": sum((d["coverage"].get("expected_tiles") or 0) for d in raster_ds),
+                    "missing_tiles": sum((d["coverage"].get("missing_tiles") or 0) for d in raster_ds),
+                    "repaired_tiles": sum((d["coverage"].get("repaired_tiles") or 0) for d in raster_ds),
+                    "placeholder_tiles": sum((d["coverage"].get("rendered_fallback") or 0) for d in raster_ds),
+                }
                 _persist_job(job, "hybrid_suite")
         except InterruptedError as exc:
             with DOWNLOAD_JOBS_LOCK:
@@ -2796,29 +3244,10 @@ def _build_mbtiles_to_file(
                     tile_bytes = raw_hs
                     was_live = True
             else:
-                tile_url = build_provider_tile_url(provider, z, x, y_xyz, "")
-                if tile_url:
-                    try:
-                        req = urllib.request.Request(tile_url, headers={"User-Agent": "GeoCorpGIS/5.0"})
-                        with urllib.request.urlopen(req, timeout=3.5) as resp:
-                            raw = resp.read()
-                            if resp.status == 200 and _is_valid_remote_tile(provider, raw):
-                                tile_bytes = raw
-                                was_live = True
-                    except Exception:
-                        tile_bytes = None
-            if tile_bytes and provider != "terrarium_hillshade":
-                try:
-                    img = Image.open(io.BytesIO(tile_bytes))
-                    if fmt == "jpg" and img.mode != "RGB":
-                        img = img.convert("RGB")
-                    elif fmt == "png" and img.mode not in ("RGB", "RGBA"):
-                        img = img.convert("RGBA")
-                    out_buf = io.BytesIO()
-                    img.save(out_buf, format="JPEG" if fmt == "jpg" else "PNG")
-                    tile_bytes = out_buf.getvalue()
-                except Exception:
-                    pass
+                raw = _fetch_remote_tile(provider, z, x, y_xyz, attempts=2)
+                if raw:
+                    tile_bytes = _reencode_tile_bytes(raw, fmt)
+                    was_live = True
             return z, x, y_xyz, tile_bytes, was_live
 
         with ThreadPoolExecutor(max_workers=16) as pool:

@@ -177,9 +177,16 @@ export interface MapDataset {
     z_index?: number;
     opacity?: number;
     tile_count?: number;
+    expected_tiles?: number;
+    missing_tiles?: number;
+    repaired_tiles?: number;
     feature_count?: number;
+    fetched_live?: number;
+    upscaled_from_parent?: number;
+    rendered_fallback?: number;
     duplicate_skipped?: number;
     native_only?: boolean;
+    last_complete_pass?: string | null;
     converted_from?: string | null;
     mbtiles_file?: string;
     save_path?: string;
