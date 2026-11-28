@@ -305,4 +305,36 @@ rows2 = sqlite3.connect(sat_path).execute("SELECT COUNT(*) FROM tiles").fetchone
 assert rows2 == expected, f"T7 FAIL: resumed rows {rows2} != {expected}"
 print(f"T7 PASS: dedicated download -> 02_Satellite_Imagery.mbtiles ({rows1} tiles, resume filled {rows2})")
 
+# ---------------------------------------------------------------------------
+# T8: Google layer selection — Satellite / Roads and Streets / Hybrid
+# ---------------------------------------------------------------------------
+_ptu = ml.PROVIDER_TILE_URLS
+_pmz = ml.PROVIDER_MAX_NATIVE_ZOOM
+assert _ptu["google_satellite"] == "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", "T8 FAIL: satellite URL"
+assert _ptu["google_roadmap"] == "https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", "T8 FAIL: roads URL"
+assert _ptu["google_hybrid"] == "https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", "T8 FAIL: hybrid URL"
+for _p in ("google_satellite", "google_roadmap", "google_hybrid"):
+    assert _pmz.get(_p) == 22, f"T8 FAIL: {_p} max zoom {_pmz.get(_p)}"
+
+# Each selection resolves to its own exact file + its own deterministic dataset id
+_t8_expected = {
+    "02_Satellite_Imagery": "02_Satellite_Imagery.mbtiles",
+    "02_Roads_Streets": "02_Roads_Streets.mbtiles",
+    "02_Hybrid_Imagery": "02_Hybrid_Imagery.mbtiles",
+}
+_t8_ids = {}
+for _base, _fname in _t8_expected.items():
+    _req = DownloadExtentReq(
+        name=_base, provider="google_satellite",
+        west=WEST, south=SOUTH, east=EAST, north=NORTH,
+        min_zoom=MIN_Z, max_zoom=MAX_Z, exact_filename=True,
+    )
+    _id, _path = ml._resolve_download_target(_req, SAVE_DIR)
+    assert os.path.basename(_path) == _fname, f"T8 FAIL: got {_path}"
+    assert not _path.endswith("_2.mbtiles"), f"T8 FAIL: unexpected suffix on {_path}"
+    _t8_ids[_base] = _id
+assert len(set(_t8_ids.values())) == 3, "T8 FAIL: each layer selection must map to its own dataset id"
+print("T8 PASS: google_satellite/roadmap/hybrid URLs (lyrs=s/m/y, z22) + exact files "
+      "02_Satellite_Imagery / 02_Roads_Streets / 02_Hybrid_Imagery with distinct dataset ids")
+
 print("\nALL TESTS PASSED")

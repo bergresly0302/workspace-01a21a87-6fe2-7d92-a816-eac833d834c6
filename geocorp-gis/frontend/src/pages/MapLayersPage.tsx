@@ -203,6 +203,18 @@ const SAT_PYRAMID_ROWS: [number, number, number][] = [
   [20, 1048576, 1099511627776],
 ];
 
+// Dedicated pack panel: the three Google Maps layer types the user picks between.
+// Each selection downloads into its own exact file (resume-safe, no _2 suffix).
+const SAT_PACK_LAYERS: Record<
+  'google_satellite' | 'google_roadmap' | 'google_hybrid',
+  { file: string; base: string; content: 'satellite' | 'roadmap' | 'hybrid'; format: 'jpg' | 'png'; en: string; ar: string }
+> = {
+  google_satellite: { file: '02_Satellite_Imagery.mbtiles', base: '02_Satellite_Imagery', content: 'satellite', format: 'jpg', en: 'Satellite Imagery', ar: 'صور الأقمار الصناعية' },
+  google_roadmap: { file: '02_Roads_Streets.mbtiles', base: '02_Roads_Streets', content: 'roadmap', format: 'png', en: 'Roads and Streets', ar: 'الطرق والشوارع' },
+  google_hybrid: { file: '02_Hybrid_Imagery.mbtiles', base: '02_Hybrid_Imagery', content: 'hybrid', format: 'png', en: 'Hybrid (Satellite + Labels)', ar: 'هجين (قمر صناعي + مسميات)' },
+};
+type SatPackLayerId = keyof typeof SAT_PACK_LAYERS;
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -230,7 +242,7 @@ const PROVIDERS = [
   { id: 'nasa_gibs_bluemarble', label: 'NASA Blue Marble Next Generation', labelAr: 'ناسا الكرة الزرقاء (Blue Marble)', content: 'satellite', note: 'NASA Earth Observatory Public Domain global satellite mosaic (z0–z8)', noteAr: 'خريطة الأقمار الصناعية العالمية من ناسا (z0–z8)' },
   { id: 'google_satellite', label: 'Google Maps — Satellite Imagery', labelAr: 'خرائط جوجل — صور الأقمار الصناعية', content: 'satellite', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
   { id: 'google_terrain', label: 'Google Maps — Terrain & Elevation', labelAr: 'خرائط جوجل — التضاريس والارتفاعات', content: 'terrain', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
-  { id: 'google_roadmap', label: 'Google Maps — Standard Roadmap', labelAr: 'خرائط جوجل — الطرق والشوارع', content: 'roadmap', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
+  { id: 'google_roadmap', label: 'Google Maps — Roads and Streets', labelAr: 'خرائط جوجل — الطرق والشوارع', content: 'roadmap', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
   { id: 'google_hybrid', label: 'Google Maps — Hybrid (Satellite + Labels)', labelAr: 'خرائط جوجل — هجين (قمر صناعي + مسميات)', content: 'hybrid', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
   { id: 'opentopomap', label: 'OpenTopoMap (Terrain & Contours)', labelAr: 'التضاريس وخطوط الكنتور (OpenTopoMap)', content: 'terrain', note: 'Open geographic source (CC-BY-SA)', noteAr: 'مصدر جغرافي مفتوح (CC-BY-SA)' },
   { id: 'aws_terrarium', label: 'Elevation DEM (Terrarium 30m Raw)', labelAr: 'نموذج الارتفاعات الرقمي الخام (Terrarium 30م)', content: 'terrain', note: 'Numerical RGB-encoded global elevation model (meters)', noteAr: 'نموذج ارتفاعات عالمي رقمي مرمز بالألوان (بالمتر)' },
@@ -299,6 +311,7 @@ export const MapLayersPage: React.FC<Props> = ({
   // Download Extent state
   const [dlName, setDlName] = useState('Europe_Mediterranean_Hybrid');
   const [provider, setProvider] = useState('esri_satellite');
+  const [satPackLayer, setSatPackLayer] = useState<SatPackLayerId>('google_satellite');
   const [customTileUrl, setCustomTileUrl] = useState('');
   const [imageryDate, setImageryDate] = useState('');
   const [nativeOnly, setNativeOnly] = useState(true);
@@ -573,8 +586,10 @@ export const MapLayersPage: React.FC<Props> = ({
     }
   };
 
-  // Dedicated button: download every tile of the specified area from Google Satellite
-  // into the fixed file 02_Satellite_Imagery.mbtiles (re-runs resume & fill gaps).
+  // Dedicated button: download every tile of the specified area from the selected
+  // Google layer (Satellite / Roads and Streets / Hybrid) into its exact file
+  // (re-runs resume & fill gaps for that same file).
+  const satPackCfg = SAT_PACK_LAYERS[satPackLayer];
   const handleDedicatedSatelliteDownload = async () => {
     setDlError('');
     setDlSuccess(null);
@@ -590,9 +605,9 @@ export const MapLayersPage: React.FC<Props> = ({
     setDownloading(true);
     try {
       const created = await onDownloadExtent({
-        name: '02_Satellite_Imagery',
-        provider: 'google_satellite',
-        layer_content: 'satellite',
+        name: satPackCfg.base,
+        provider: satPackLayer,
+        layer_content: satPackCfg.content,
         custom_tile_url: '',
         west,
         south,
@@ -600,7 +615,7 @@ export const MapLayersPage: React.FC<Props> = ({
         north,
         min_zoom: minZoom,
         max_zoom: maxZoom,
-        tile_format: 'jpg',
+        tile_format: satPackCfg.format,
         custom_boundary: parsedBoundary,
         imagery_date: imageryDate.trim(),
         native_only: nativeOnly,
@@ -609,7 +624,7 @@ export const MapLayersPage: React.FC<Props> = ({
       });
       setDlSuccess(created);
     } catch (err) {
-      setDlError(err instanceof Error ? err.message : 'Satellite download failed');
+      setDlError(err instanceof Error ? err.message : `${satPackCfg.en} download failed`);
     } finally {
       setDownloading(false);
     }
@@ -1483,7 +1498,12 @@ export const MapLayersPage: React.FC<Props> = ({
                         north,
                         min_zoom: minZoom,
                         max_zoom: maxZoom,
-                        satellite_provider: provider.includes('satellite') || provider.includes('nasa') || provider === 'custom_xyz' ? provider : 'esri_satellite',
+                        satellite_provider:
+                          provider.includes('satellite') || provider.includes('nasa') || provider === 'google_hybrid' || provider === 'custom_xyz'
+                            ? provider
+                            : provider.startsWith('google_')
+                              ? 'google_satellite'
+                              : 'esri_satellite',
                         bathymetry_provider: 'gebco_wms',
                         terrain_provider: 'terrarium_hillshade',
                         imagery_date: imageryDate.trim(),
@@ -1736,9 +1756,41 @@ export const MapLayersPage: React.FC<Props> = ({
                     {t('satPackTitle')}
                   </h4>
                 </div>
-                <Badge tone="emerald">Google · EPSG:3857 · TMS · JPEG</Badge>
+                <Badge tone="emerald">Google · EPSG:3857 · TMS · {satPackCfg.format.toUpperCase()}</Badge>
               </div>
               <p className="text-xs text-emerald-800 dark:text-emerald-300">{t('satPackSub')}</p>
+
+              {/* Google layer selection: Satellite / Roads and Streets / Hybrid */}
+              <div className="space-y-1">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">
+                  {lang === 'ar' ? 'طبقة جوجل' : 'Google layer'}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(Object.keys(SAT_PACK_LAYERS) as SatPackLayerId[]).map((id) => {
+                    const opt = SAT_PACK_LAYERS[id];
+                    const checked = satPackLayer === id;
+                    return (
+                      <label
+                        key={id}
+                        className={`px-3 py-1.5 rounded-lg border cursor-pointer flex items-center gap-2 text-xs ${
+                          checked
+                            ? 'bg-emerald-100 dark:bg-emerald-900/50 border-emerald-500 text-emerald-900 dark:text-emerald-100 font-semibold'
+                            : 'bg-white/70 dark:bg-slate-900/40 border-emerald-200 dark:border-emerald-900 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="satPackLayer"
+                          checked={checked}
+                          onChange={() => setSatPackLayer(id)}
+                          className="accent-emerald-600"
+                        />
+                        {lang === 'ar' ? opt.ar : opt.en}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
 
               <div className="text-xs text-slate-700 dark:text-slate-200">
                 {estimate ? (
@@ -1786,10 +1838,10 @@ export const MapLayersPage: React.FC<Props> = ({
                   icon={<Satellite className="w-4 h-4" />}
                   onClick={handleDedicatedSatelliteDownload}
                 >
-                  {downloading ? t('satPackBusy') : t('satPackBtn')}
+                  {downloading ? t('satPackBusy') : `${t('satPackBtn')} ${satPackCfg.file}`}
                 </Button>
                 <span className="text-[11px] font-mono-tabular text-slate-600 dark:text-slate-400 break-all">
-                  {t('satPackSavesTo')}: {saveDir}/02_Satellite_Imagery.mbtiles
+                  {t('satPackSavesTo')}: {saveDir}/{satPackCfg.file}
                 </span>
               </div>
             </div>

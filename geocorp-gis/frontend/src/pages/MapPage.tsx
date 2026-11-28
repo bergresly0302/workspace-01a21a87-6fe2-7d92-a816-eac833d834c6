@@ -878,7 +878,14 @@ export const MapPage: React.FC<Props> = ({
               await onDownloadFullBundle({
                 name: `Site_${liveLat.toFixed(5)}_${liveLon.toFixed(5)}`,
                 provider: isOffline ? 'geocorp_offline' : basemap,
-                layer_content: basemap.includes('terrain') || basemap.includes('topo') || basemap === 'aws_terrarium' ? 'terrain' : 'satellite',
+                layer_content:
+                  basemap.includes('terrain') || basemap.includes('topo') || basemap === 'aws_terrarium'
+                    ? 'terrain'
+                    : basemap === 'google_roadmap' || basemap === 'osm'
+                      ? 'roadmap'
+                      : basemap === 'google_hybrid'
+                        ? 'hybrid'
+                        : 'satellite',
                 custom_tile_url: '',
                 west: b.west,
                 south: b.south,

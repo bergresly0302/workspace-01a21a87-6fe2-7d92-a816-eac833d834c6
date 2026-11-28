@@ -200,7 +200,7 @@ python tests/test_tile_repair.py
   config, so it never touches your `app.db` or download settings.
 * Covers: retry/backoff + Google `mt0–mt3` host rotation, download repair phase,
   `complete-mbtiles` gap filling, idempotency, image re-encode, exact-filename resolution,
-  dedicated download + resume (7 test cases).
+  dedicated download + resume, Google layer selection (8 test cases).
 
 ---
 
@@ -246,16 +246,25 @@ Open **http://localhost:5173**, sign in as `admin@geocorp.io` / `admin123`, then
 * **MBTiles format** — a SQLite file with `metadata` + `tiles` tables, Web Mercator **EPSG:3857**,
   **TMS** row ordering (`tms_y = 2^z − 1 − xyz_y`), PNG or JPEG images.
 
-### 7.3 Dedicated download → `02_Satellite_Imagery.mbtiles`
+### 7.3 Dedicated download → pick a Google layer, exact file per selection
 
 1. **Map Layers → Download Map & Extent** tab.
 2. Set the **geographic extent**: type W/S/E/N, use presets (New York, Europe, country lookup),
    paste a Google Maps coordinate, or **Draw / Pick on Map**; optionally paste a GeoJSON boundary.
 3. Set **Minimum/Maximum Zoom** (0–22). Read the live estimate in the green panel —
    lower Max Zoom if the tile count warning appears.
-4. Click **`Download 02_Satellite_Imagery.mbtiles`** (green *Dedicated Download* panel).
-   * Provider is forced to **Google Satellite**, JPEG, EPSG:3857 · TMS.
-   * The file is always saved as exactly `<save_dir>/02_Satellite_Imagery.mbtiles` (no suffix).
+4. In the green *Dedicated Download* panel, **choose the Google layer** and click **Download**:
+
+   | Google layer | Tile source | Exact output file (no suffix) | Format |
+   | --- | --- | --- | --- |
+   | **Satellite Imagery** (default) | `lyrs=s` | `<save_dir>/02_Satellite_Imagery.mbtiles` | JPEG |
+   | **Roads and Streets** | `lyrs=m` | `<save_dir>/02_Roads_Streets.mbtiles` | PNG |
+   | **Hybrid (Satellite + Labels)** | `lyrs=y` | `<save_dir>/02_Hybrid_Imagery.mbtiles` | PNG |
+
+   * EPSG:3857 · TMS row order for all three; each selection keeps its **own file and dataset
+     record** — they never mix tiles.
+   * The general provider dropdown (Google Maps — Satellite / Roads and Streets / Hybrid)
+     works the same way for the regular *Download Extent* button.
 5. Watch the **progress banner**: percent, tiles, bytes, ETA, current zoom — with
    **Pause / Resume / Cancel** buttons.
 6. When finished, the layer appears under **Active Layers**; download it or **Display on Map**.
