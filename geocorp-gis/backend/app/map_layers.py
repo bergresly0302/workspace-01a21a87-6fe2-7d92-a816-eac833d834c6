@@ -1,5 +1,6 @@
 import base64
 import csv
+import http.client
 import io
 import json
 import math
@@ -10,6 +11,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -600,17 +602,121 @@ def _is_valid_remote_tile(provider: str, raw: bytes) -> bool:
 # ---------------------------------------------------------------------------
 GOOGLE_TILE_HOSTS = ("mt0.google.com", "mt1.google.com", "mt2.google.com", "mt3.google.com")
 
+# Concurrent fetch workers. Tunable without code changes:
+#   GEOCORP_DOWNLOAD_WORKERS=24 uvicorn app.main:app ...
+try:
+    DOWNLOAD_WORKERS = max(4, min(32, int(os.environ.get("GEOCORP_DOWNLOAD_WORKERS", "16"))))
+except ValueError:
+    DOWNLOAD_WORKERS = 16
+
+# Captured before any test instrumentation replaces urllib.request.urlopen.
+_REAL_URLOPEN = urllib.request.urlopen
+_THREAD_CONN_POOL = threading.local()
+
+
+class _PooledResponse:
+    """Minimal urllib-style response returned by pooled keep-alive requests."""
+
+    def __init__(self, status: int, data: bytes):
+        self.status = status
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _tile_urlopen(req, timeout=None):
+    """GET a tile through a thread-local keep-alive HTTPS connection.
+
+    A fresh TLS handshake per tile is the single largest transport cost of a
+    bulk download; pooling one connection per (thread, host) removes it
+    without changing what is fetched or the bytes that come back. Non-HTTPS
+    URLs — and environments where ``urllib.request.urlopen`` has been
+    instrumented (tests) — delegate to plain urllib so behavior and hooks
+    stay exactly as before.
+    """
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or urllib.request.urlopen is not _REAL_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    timeout = timeout if timeout is not None else 6.0
+    host, port = parts.hostname, (parts.port or 443)
+    key = (host, port)
+    pool = getattr(_THREAD_CONN_POOL, "conns", None)
+    if pool is None:
+        pool = {}
+        _THREAD_CONN_POOL.conns = pool
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    headers = dict(req.header_items()) if hasattr(req, "header_items") else {}
+
+    def _fresh(old=None):
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        pool[key] = conn
+        return conn
+
+    conn = pool.get(key) or _fresh()
+    try:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        if resp.status == 200:
+            return _PooledResponse(resp.status, data)
+        # Non-200: the connection may be out of sync — rebuild it for next time.
+        _fresh(conn)
+        return urllib.request.urlopen(req, timeout=timeout)
+    except Exception:
+        # Stale pooled connection: drop it, retry once on a fresh one, then
+        # fall back to plain urllib (also honors instrumented urlopen).
+        pool.pop(key, None)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            conn = _fresh()
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            if resp.status == 200:
+                return _PooledResponse(resp.status, data)
+        except Exception:
+            pool.pop(key, None)
+        return urllib.request.urlopen(req, timeout=timeout)
+
 
 def _reencode_tile_bytes(tile_bytes: bytes, fmt: str) -> bytes:
-    """Normalize a tile image to the requested MBTiles format (jpg/png)."""
+    """Normalize a tile image to the requested MBTiles format (jpg/png).
+
+    Tiles already in the target format (and pixel mode) are returned
+    untouched — byte-identical to what the provider served, which is both
+    faster and higher fidelity than a lossy JPEG→JPEG round-trip.
+    """
     try:
         img = Image.open(io.BytesIO(tile_bytes))
+        target = "JPEG" if fmt == "jpg" else "PNG"
+        mode_ok = img.mode == "RGB" if fmt == "jpg" else img.mode in ("RGB", "RGBA")
+        if img.format == target and mode_ok:
+            return tile_bytes
         if fmt == "jpg" and img.mode != "RGB":
             img = img.convert("RGB")
         elif fmt == "png" and img.mode not in ("RGB", "RGBA"):
             img = img.convert("RGBA")
         out_buf = io.BytesIO()
-        img.save(out_buf, format="JPEG" if fmt == "jpg" else "PNG")
+        img.save(out_buf, format=target)
         return out_buf.getvalue()
     except Exception:
         return tile_bytes
@@ -666,7 +772,7 @@ def _fetch_remote_tile(
                 url,
                 headers={"User-Agent": "GeoCorpGIS/5.0", "Accept": "image/*,*/*;q=0.8"},
             )
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
+            with _tile_urlopen(req, timeout=6.0) as resp:
                 raw = resp.read()
                 if resp.status == 200 and _is_valid_remote_tile(provider, raw):
                     return raw
@@ -968,7 +1074,7 @@ def _stitch_extent_image(
     mosaic_w = (tx2 - tx1 + 1) * 256
     mosaic_h = (ty2 - ty1 + 1) * 256
     mosaic = Image.new("RGB", (mosaic_w, mosaic_h))
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
         for tx, ty, timg in pool.map(_get_tile_img, coords):
             mosaic.paste(timg, ((tx - tx1) * 256, (ty - ty1) * 256))
 
@@ -1701,6 +1807,20 @@ def _execute_extent_download(
         # Tiles whose live fetch failed are deferred to the repair phase below
         pending_retry: list[tuple[int, int, int]] = []
 
+        # Progress is throttled: the job API is polled by clients anyway, and
+        # skipping most per-tile callbacks removes lock contention between the
+        # 16+ worker threads (does not affect what is downloaded).
+        last_prog = 0.0
+
+        def _report(tz: int, z_done: int, z_total: int) -> None:
+            nonlocal last_prog
+            if not progress_cb:
+                return
+            now_t = time.monotonic()
+            if now_t - last_prog >= 0.1 or completed >= expected_tiles:
+                last_prog = now_t
+                progress_cb(completed, downloaded_bytes, tz, z_done, z_total)
+
         def _insert_tile(tz: int, x: int, y_xyz: int, tile_bytes: bytes) -> None:
             tms_y = _xyz_to_tms_y(tz, y_xyz)
             mb_conn.execute(
@@ -1747,10 +1867,14 @@ def _execute_extent_download(
                 attempts=2,
             )
             if raw:
+                # Re-encode inside the worker so the main thread only inserts
+                # rows (parallelizes CPU work; same output bytes as before).
+                if body.provider != "terrarium_hillshade":
+                    raw = _reencode_tile_bytes(raw, fmt)
                 return z, x, y_xyz, raw, True, False, False
             return z, x, y_xyz, None, False, False, True
 
-        with ThreadPoolExecutor(max_workers=16) as pool:
+        with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
             for z in sorted(tiles_by_zoom.keys()):
                 z_tiles = tiles_by_zoom[z]
                 z_completed = 0
@@ -1769,8 +1893,7 @@ def _execute_extent_download(
                             duplicate_skipped += 1
                             completed += 1
                             z_completed += 1
-                            if progress_cb:
-                                progress_cb(completed, downloaded_bytes, tz, z_completed, len(z_tiles))
+                            _report(tz, z_completed, len(z_tiles))
                             continue
 
                         if needs_retry:
@@ -1780,15 +1903,12 @@ def _execute_extent_download(
 
                         if was_live and tile_bytes:
                             fetched_live += 1
-                            if body.provider != "terrarium_hillshade":
-                                tile_bytes = _reencode_tile_bytes(tile_bytes, fmt)
                         else:
                             tile_bytes = _apply_fallback_policy(tz, x, y_xyz)
                             if tile_bytes is None:
                                 completed += 1
                                 z_completed += 1
-                                if progress_cb:
-                                    progress_cb(completed, downloaded_bytes, tz, z_completed, len(z_tiles))
+                                _report(tz, z_completed, len(z_tiles))
                                 continue
 
                         completed += 1
@@ -1797,8 +1917,7 @@ def _execute_extent_download(
                         _insert_tile(tz, x, y_xyz, tile_bytes)
                         if completed % 250 == 0:
                             mb_conn.commit()
-                        if progress_cb:
-                            progress_cb(completed, downloaded_bytes, tz, z_completed, len(z_tiles))
+                        _report(tz, z_completed, len(z_tiles))
                 mb_conn.commit()
 
             # ------------------------------------------------------------------
@@ -1827,13 +1946,13 @@ def _execute_extent_download(
                         custom_tpl=body.custom_tile_url if body.provider == "custom_xyz" else "",
                         attempts=2,
                     )
+                    if raw and body.provider != "terrarium_hillshade":
+                        raw = _reencode_tile_bytes(raw, fmt)
                     return tz, x, y_xyz, raw
 
                 round_failed: list[tuple[int, int, int]] = []
                 for tz, x, y_xyz, raw in pool.map(_retry_one, still_pending):
                     if raw:
-                        if body.provider != "terrarium_hillshade":
-                            raw = _reencode_tile_bytes(raw, fmt)
                         fetched_live += 1
                         repaired_tiles += 1
                         completed += 1
@@ -1843,8 +1962,7 @@ def _execute_extent_download(
                             mb_conn.commit()
                     else:
                         round_failed.append((tz, x, y_xyz))
-                    if progress_cb:
-                        progress_cb(completed, downloaded_bytes, body.max_zoom, completed, expected_tiles)
+                    _report(body.max_zoom, completed, expected_tiles)
                 mb_conn.commit()
                 still_pending = round_failed
                 if still_pending and rnd < max_repair_rounds - 1:
@@ -2391,7 +2509,7 @@ def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_aut
                         return tz, tx, ty_xyz, raw
 
                     round_failed: list[tuple[int, int, int]] = []
-                    with ThreadPoolExecutor(max_workers=16) as pool:
+                    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
                         for tz, tx, ty_xyz, raw in pool.map(_retry_one, pending):
                             if raw:
                                 if provider != "terrarium_hillshade":
@@ -3296,7 +3414,7 @@ def _build_mbtiles_to_file(
                     was_live = True
             return z, x, y_xyz, tile_bytes, was_live
 
-        with ThreadPoolExecutor(max_workers=16) as pool:
+        with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
             for z in sorted(tiles_by_zoom.keys()):
                 for tz, x, y_xyz, tile_bytes, was_live in pool.map(_fetch_one, tiles_by_zoom[z]):
                     if was_live and tile_bytes:

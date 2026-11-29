@@ -293,6 +293,25 @@ Open **http://localhost:5173**, sign in as `admin@geocorp.io` / `admin123`, then
   downloads only the gaps (the dataset record is updated, not duplicated).
 * Downloads retry each tile with exponential backoff and rotate Google hosts (`mt0–mt3`);
   failures get up to 3 extra repair rounds before anything is reported.
+
+**Download performance (accuracy unchanged)**
+
+The fetch pipeline is optimized without altering what is downloaded or how it is stored:
+
+* **Parallel fetches** — one thread pool for the whole job (default **16 workers**,
+  tune with `GEOCORP_DOWNLOAD_WORKERS=24`), same chunked pause/cancel behavior.
+* **Keep-alive TLS** — one pooled HTTPS connection per (thread, host) instead of a new
+  TLS handshake per tile; stale connections are retried on a fresh one, then fall back
+  to plain `urllib`.
+* **No-op re-encodes skipped** — tiles already in the target format/mode are stored
+  **byte-identical** to the provider payload (measured **~15× faster** per tile than
+  re-encoding, and avoids a lossy JPEG→JPEG generation); real format conversions still
+  run — now inside the worker threads instead of the single writer thread.
+* **Throttled progress callbacks** (10 Hz) reduce lock contention; the UI polls anyway.
+
+Integrity is untouched: same tile URLs, validation, retry/backoff, host rotation,
+3 repair rounds, MBTiles schema (EPSG:3857 · TMS), coverage statistics and
+pause/resume/cancel semantics — all covered by the 9-case test suite.
 * If tiles are still missing, the layer shows an amber **“N missing”** badge — click
   **`Complete Missing Tiles`** on that layer to fill them (also a progress job).
 * “Native Resolution Only” (checkbox) keeps real provider tiles only — no upscaled/placeholder

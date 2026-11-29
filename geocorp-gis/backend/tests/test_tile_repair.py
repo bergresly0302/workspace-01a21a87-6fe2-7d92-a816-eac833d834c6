@@ -218,6 +218,10 @@ good = ml._reencode_tile_bytes(_make_png(1), "jpg")
 from PIL import Image  # noqa: E402
 
 assert Image.open(io.BytesIO(good)).format == "JPEG"
+# Same-format tiles must be stored byte-identical to the provider's payload
+# (no lossy JPEG→JPEG round-trip — faster and higher fidelity).
+_same_png = _make_png(7)
+assert ml._reencode_tile_bytes(_same_png, "png") == _same_png, "T5 FAIL: same-format bytes must pass through untouched"
 print("T5 PASS: reencode helper")
 
 # ---------------------------------------------------------------------------
