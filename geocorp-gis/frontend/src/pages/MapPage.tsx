@@ -756,11 +756,15 @@ export const MapPage: React.FC<Props> = ({
       {extentDrawMode && (
         <div className="absolute top-14 left-1/2 -translate-x-1/2 z-1000 flex flex-wrap items-center gap-2.5 px-4 py-2 rounded-full bg-emerald-700 text-white shadow-xl text-xs font-semibold">
           <Square className="w-4 h-4" />
-          Click vertices to draw a custom boundary ({drawPoints.length} pts)
-          <button onClick={finishBoundaryDraw} className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white text-emerald-800 font-bold cursor-pointer">
-            <Check className="w-3.5 h-3.5" /> Use Extent ({drawPoints.length >= 3 ? 'Polygon' : 'Viewport'})
+          {t('extentDrawHint')} ({drawPoints.length} {t('extentDrawPts')})
+          <button
+            onClick={finishBoundaryDraw}
+            title={lang === 'ar' ? 'حفظ التخطيط وتطبيقه على نموذج التنزيل وإظهاره على الخريطة' : 'Saves the layout, applies it to the download form and draws it on the map'}
+            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white text-emerald-800 font-bold cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" /> {t('extentDrawSave')} ({drawPoints.length >= 3 ? t('extentDrawPolygon') : t('extentDrawViewport')})
           </button>
-          <button onClick={() => { setDrawPoints([]); onCancelExtentDraw(); }} className="underline cursor-pointer">Cancel</button>
+          <button onClick={() => { setDrawPoints([]); onCancelExtentDraw(); }} className="underline cursor-pointer">{t('extentDrawCancel')}</button>
         </div>
       )}
 

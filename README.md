@@ -259,8 +259,15 @@ Open **http://localhost:5173**, sign in as `admin@geocorp.io` / `admin123`, then
      excluded levels are never fetched.
    * **Outline on the map:** the active extent is drawn live on the Map tab — a dashed
      emerald rectangle for typed bounds, or the actual polygon when you draw/paste a boundary.
-     Use **Draw / Pick on Map** to click vertices (3+ = polygon, fewer = viewport), then
-     *Use Extent*; the outline stays visible until you change the extent or hit **Clear**.
+     Use **Draw / Pick on Map** to click vertices (3+ = polygon, fewer = viewport), then click
+     the green **“Save outline to download form”** button in the draw banner — that is the
+     button that saves the layout (it applies the extent to the download form and draws the
+     outline on the map). The outline stays visible until you change the extent or hit **Clear**.
+   * **Zoom validation:** values outside **0–22** (or Minimum > Maximum) pause the estimate and
+     downloads and show a red explanation right under the zoom inputs — the Web-Mercator tile
+     pyramid simply has no levels beyond z22. Very large *valid* zoom ranges over big extents
+     can exceed free disk space; the dedicated button then says so explicitly (lower Max Zoom
+     or exclude levels). Per-provider native caps: Google z22 · Esri/OSM z19 · terrain z15.
 4. In the green *Dedicated Download* panel, **choose the Google layer** and click **Download**:
 
    | Google layer | Tile source | Exact output file (no suffix) | Format |

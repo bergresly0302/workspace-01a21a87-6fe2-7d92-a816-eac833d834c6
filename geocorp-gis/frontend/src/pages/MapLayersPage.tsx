@@ -1494,6 +1494,12 @@ export const MapLayersPage: React.FC<Props> = ({
                 </div>
               </div>
 
+              {zoomInvalid && (
+                <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-300 font-medium">
+                  {t('zoomInvalidMsg')}
+                </div>
+              )}
+
               {/* Per-zoom tile selection — include/exclude each level of the pyramid */}
               {!zoomInvalid && (
                 <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
@@ -1987,6 +1993,11 @@ export const MapLayersPage: React.FC<Props> = ({
                   {t('satPackSavesTo')}: {saveDir}/{satPackCfg.file}
                 </span>
               </div>
+              {(enabledZooms.length === 0 || (!!estimate && !estimate.within_limit)) && (
+                <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                  {enabledZooms.length === 0 ? t('zoomPausedNoLevels') : t('zoomPausedDisk')}
+                </div>
+              )}
             </div>
 
             {dlError && (
