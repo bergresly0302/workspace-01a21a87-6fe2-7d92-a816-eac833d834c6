@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   LayoutDashboard, Map as MapIcon, Building2, FileSliders, RefreshCw,
   Database, Shield, Settings, LogOut, Menu, X, Plus, Sun, Moon, Wifi, WifiOff, Globe2, Layers, Languages
@@ -585,6 +585,124 @@ export function App() {
   ];
 
   const activeForm = forms.find((f) => f.id === activeFormId) || forms[0] || null;
+
+  // Save a finished server-side file into the user's browser Downloads.
+  const saveFileToBrowser = async (filename: string): Promise<boolean> => {
+    if (!session || !filename) return false;
+    try {
+      const dlRes = await fetch(`/api/v1/map-datasets/download-saved-file?filename=${encodeURIComponent(filename)}`, {
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          'X-Auth-Token': session.token,
+          'X-Organization-Id': session.activeOrgId,
+        },
+      });
+      if (!dlRes.ok) return false;
+      const blob = await dlRes.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // Page refresh wipes the progress banner even though the server job keeps
+  // running — re-attach to any active/interrupted job on mount.
+  const rehydrateRef = useRef(false);
+  useEffect(() => {
+    if (!session) {
+      rehydrateRef.current = false;
+      return;
+    }
+    if (rehydrateRef.current) return;
+    rehydrateRef.current = true;
+    let stopped = false;
+    type JobState = {
+      job_id: string;
+      name?: string;
+      status: string;
+      save_path: string;
+      total_tiles: number;
+      completed_tiles: number;
+      downloaded_bytes: number;
+      percent: number;
+      elapsed_seconds: number;
+      eta_seconds: number | null;
+      current_zoom: number;
+      min_zoom: number;
+      max_zoom: number;
+      zoom_layers: { z: number; total: number; completed: number; status: 'pending' | 'downloading' | 'done' }[];
+      error?: string | null;
+      dataset?: MapDataset | null;
+    };
+    const toProgress = (j: JobState, status: DownloadProgressInfo['status']) => ({
+      jobId: status === 'running' || status === 'paused' ? j.job_id : undefined,
+      label: j.name || 'Download',
+      savePath: j.save_path || '',
+      percent: j.percent ?? 0,
+      downloadedBytes: j.downloaded_bytes ?? 0,
+      completedTiles: j.completed_tiles,
+      totalTiles: j.total_tiles,
+      currentZoom: j.current_zoom,
+      minZoom: j.min_zoom,
+      maxZoom: j.max_zoom,
+      zoomLayers: j.zoom_layers,
+      elapsedSeconds: j.elapsed_seconds ?? 0,
+      etaSeconds: j.eta_seconds ?? null,
+      status,
+      error: j.error,
+    });
+    (async () => {
+      try {
+        const res = await apiFetch<{ jobs: JobState[] }>('/map-datasets/download-jobs', session);
+        const live = res.jobs.find((j) => j.status === 'running' || j.status === 'paused');
+        const interrupted = res.jobs.find((j) => j.status === 'interrupted');
+        const job = live || interrupted;
+        if (!job || stopped) return;
+        if (!live) {
+          setDownloadProgress(toProgress(job, 'failed'));
+          return;
+        }
+        setDownloadProgress(toProgress(job, job.status === 'paused' ? 'paused' : 'running'));
+        while (!stopped) {
+          await new Promise((r) => setTimeout(r, 500));
+          const j = await apiFetch<JobState>(`/map-datasets/download-jobs/${job.job_id}`, session);
+          if (stopped) break;
+          const status: DownloadProgressInfo['status'] =
+            j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled' || j.status === 'paused'
+              ? j.status
+              : 'running';
+          setDownloadProgress(toProgress(j, status));
+          if (status !== 'running' && status !== 'paused') {
+            if (status === 'completed') {
+              try {
+                const fresh = await apiFetch<MapDataset[]>('/map-datasets', session);
+                setMapDatasets(fresh);
+                await offlineStore.saveMapDatasets(fresh);
+              } catch { /* keep the banner even if the refresh fails */ }
+              const fname = (j.dataset?.coverage?.save_path || j.save_path || '').split(/[\\/]/).pop() || '';
+              if (fname && (await saveFileToBrowser(fname))) {
+                showToast(`Saved ${fname} to your browser Downloads`);
+              }
+            }
+            break;
+          }
+        }
+      } catch {
+        /* no active jobs or offline — nothing to re-attach */
+      }
+    })();
+    return () => {
+      stopped = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session]);
+
   const activeOrg = session.organizations.find((o) => o.id === session.activeOrgId);
 
   const handleDownloadCompleteMap = async (payload: {
@@ -1172,10 +1290,13 @@ export function App() {
                   finalDataset.offline_cached_tiles = cached;
                 }
                 const missingNow = finalDataset.coverage?.missing_tiles ?? 0;
+                const savedPath = finalDataset.coverage?.save_path || started.save_path;
+                const savedName = savedPath.split(/[\\/]/).pop() || '';
+                const alsoToBrowser = savedName ? await saveFileToBrowser(savedName) : false;
                 showToast(
                   missingNow > 0
-                    ? `Download finished with ${missingNow} missing tiles — run "Complete Missing Tiles" to fill the gaps. Saved to ${finalDataset.coverage?.save_path || started.save_path}`
-                    : `Download complete! Saved to ${finalDataset.coverage?.save_path || started.save_path}`
+                    ? `Download finished with ${missingNow} missing tiles — run "Complete Missing Tiles" to fill the gaps. ${savedPath}${alsoToBrowser ? ' · and to your browser Downloads' : ''}`
+                    : `Download complete! ${savedPath}${alsoToBrowser ? ' · and to your browser Downloads' : ''}`
                 );
                 return finalDataset;
               }}

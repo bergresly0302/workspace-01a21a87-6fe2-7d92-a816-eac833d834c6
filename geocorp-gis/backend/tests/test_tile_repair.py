@@ -274,6 +274,10 @@ if os.path.exists(sat_path):
 job1 = ml.start_download_job(sat_body, CTX)
 assert os.path.basename(job1["save_path"]) == "02_Satellite_Imagery.mbtiles", f"T7 FAIL: {job1['save_path']}"
 
+def _list_ids(res: dict) -> list:
+    return [j.get("job_id") for j in res.get("jobs", [])]
+
+
 def _wait_job(job_id: str, timeout: float = 60) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -392,5 +396,106 @@ assert _t9_zooms2 == {3}, f"T9 FAIL: complete added other zooms: {_t9_zooms2}"
 assert _t9_rows2 == _t9_expected, f"T9 FAIL: complete rows {_t9_rows2} != {_t9_expected}"
 print(f"T9 PASS: zoom_levels selection — estimate z3-only={_z3_count}, download kept only z3 "
       f"({_t9_rows} tiles), complete refilled the hole without touching z0-z2/z4")
+
+# ---------------------------------------------------------------------------
+# T10: outage fallbacks are recorded and REFECTCHED by the next run of the
+# same exact file (an internet interruption must not bake placeholders forever)
+# ---------------------------------------------------------------------------
+ALWAYS_FAIL.clear()
+CALLS.clear()
+
+_t10_tiles = _enumerate_xyz_tiles_by_zoom(WEST, SOUTH, EAST, NORTH, MIN_Z, MAX_Z, None)
+_t10_fail = sorted(_t10_tiles[MAX_Z])[0][:3]
+ALWAYS_FAIL.add(_t10_fail)
+
+_t10_body = DownloadExtentReq(
+    name="T10_Resume", provider="google_satellite", layer_content="satellite",
+    west=WEST, south=SOUTH, east=EAST, north=NORTH,
+    min_zoom=MIN_Z, max_zoom=MAX_Z,
+    tile_format="jpg", native_only=False, exact_filename=True,
+)
+_t10_job = ml.start_download_job(_t10_body, CTX)
+_t10 = _wait_job(_t10_job["job_id"], timeout=120)
+assert _t10["status"] == "completed", f"T10 FAIL: run1 {_t10['status']} err={_t10.get('error')}"
+_t10_cov = _t10["dataset"]["coverage"]
+_t10_fb1 = {tuple(k) for k in (_t10_cov.get("fallback_tiles") or [])}
+assert _t10_fail in _t10_fb1, f"T10 FAIL: fallback key {_t10_fail} not recorded (got {len(_t10_fb1)} keys)"
+_t10_path = _t10["save_path"]
+_t10_row1 = sqlite3.connect(_t10_path).execute(
+    "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
+    (_t10_fail[0], _t10_fail[1], ml._xyz_to_tms_y(_t10_fail[0], _t10_fail[2])),
+).fetchone()
+_t10_real = ml._reencode_tile_bytes(_make_png(_t10_fail[0] * 100000 + _t10_fail[1] * 100 + _t10_fail[2]), "jpg")
+assert _t10_row1 is not None, "T10 FAIL: fallback tile should be present after run1"
+assert bytes(_t10_row1[0]) != _t10_real, "T10 FAIL: run1 should have stored fallback bytes, not live bytes"
+
+# Provider recovered -> second run of the SAME exact file must refetch it
+ALWAYS_FAIL.clear()
+_t10_calls_before = CALLS.get(_t10_fail, 0)
+_t10_job2 = ml.start_download_job(_t10_body, CTX)
+_t10b = _wait_job(_t10_job2["job_id"], timeout=120)
+assert _t10b["status"] == "completed", f"T10 FAIL: run2 {_t10b['status']} err={_t10b.get('error')}"
+assert _t10b["save_path"] == _t10_path, f"T10 FAIL: run2 must reuse the same file, got {_t10b['save_path']}"
+_t10_fb2 = {tuple(k) for k in (_t10b["dataset"]["coverage"].get("fallback_tiles") or [])}
+assert _t10_fail not in _t10_fb2, f"T10 FAIL: refetched key must leave fallback list (still {_t10_fb2})"
+assert CALLS.get(_t10_fail, 0) > _t10_calls_before, "T10 FAIL: fallback tile was not refetched"
+_t10_row2 = sqlite3.connect(_t10_path).execute(
+    "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
+    (_t10_fail[0], _t10_fail[1], ml._xyz_to_tms_y(_t10_fail[0], _t10_fail[2])),
+).fetchone()
+assert bytes(_t10_row2[0]) == _t10_real, "T10 FAIL: resumed tile must be the real provider bytes"
+print(f"T10 PASS: fallback key {list(_t10_fail)} recorded on outage, refetched on resume "
+      f"(calls {_t10_calls_before} -> {CALLS[_t10_fail]}), file {_t10_path}")
+
+# ---------------------------------------------------------------------------
+# T11: GET list_download_jobs re-attach after refresh (org isolation +
+# interrupted surfacing for jobs whose server thread is gone)
+# ---------------------------------------------------------------------------
+_t11_live = "job-t11live"
+_t11_other = "job-t11other"
+_t11_db = "job-t11dbonly"
+_t11_base = {
+    "org_id": "org-test", "status": "running", "save_path": "/tmp/t11.mbtiles",
+    "name": "T11 Live Job", "total_tiles": 100, "completed_tiles": 40,
+    "downloaded_bytes": 12345, "percent": 40.0, "elapsed_seconds": 5.0,
+    "eta_seconds": 7.5, "current_zoom": 2, "min_zoom": 0, "max_zoom": 4,
+    "zoom_layers": [{"z": 2, "total": 100, "completed": 40, "status": "downloading"}],
+    "error": None,
+}
+with ml.DOWNLOAD_JOBS_LOCK:
+    ml.DOWNLOAD_JOBS[_t11_live] = {"job_id": _t11_live, **_t11_base}
+    ml.DOWNLOAD_JOBS[_t11_other] = {
+        "job_id": _t11_other, **_t11_base, "org_id": "org-other", "name": "Other org job",
+    }
+_t11_state = {"job_id": _t11_db, "name": "T11 DB Only", "save_path": "/tmp/t11db.mbtiles",
+              "percent": 10.0, "total_tiles": 50, "completed_tiles": 5,
+              "downloaded_bytes": 999, "elapsed_seconds": 2.0, "eta_seconds": 18.0,
+              "current_zoom": 1, "min_zoom": 0, "max_zoom": 4, "zoom_layers": []}
+with ml.get_conn() as _c11:
+    _c11.execute(
+        """INSERT OR REPLACE INTO download_jobs
+           (job_id, organization_id, dataset_id, job_type, status, payload_json, state_json, created_at, updated_at)
+           VALUES (?, 'org-test', NULL, 'extent_download', 'running', '{}', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')""",
+        (_t11_db, json.dumps(_t11_state)),
+    )
+try:
+    _t11_res = ml.list_download_jobs(CTX)
+    _t11_by_id = {j["job_id"]: j for j in _t11_res["jobs"]}
+    assert _t11_live in _t11_by_id, f"T11 FAIL: live job missing from {_list_ids(_t11_res)}"
+    assert _t11_other not in _t11_by_id, "T11 FAIL: other org's job leaked into the list"
+    assert _t11_db in _t11_by_id, "T11 FAIL: DB-only running job must surface after refresh"
+    _t11_int = _t11_by_id[_t11_db]
+    assert _t11_int["status"] == "interrupted", f"T11 FAIL: status {_t11_int['status']}"
+    assert _t11_int.get("name") == "T11 DB Only", f"T11 FAIL: name {_t11_int.get('name')}"
+    assert _t11_int.get("error"), "T11 FAIL: interrupted job must carry an error hint"
+    assert _t11_int.get("percent") == 10.0, f"T11 FAIL: progress lost ({_t11_int.get('percent')})"
+    assert _t11_by_id[_t11_live].get("name") == "T11 Live Job", "T11 FAIL: live job shape"
+finally:
+    with ml.DOWNLOAD_JOBS_LOCK:
+        ml.DOWNLOAD_JOBS.pop(_t11_live, None)
+        ml.DOWNLOAD_JOBS.pop(_t11_other, None)
+    with ml.get_conn() as _c11:
+        _c11.execute("DELETE FROM download_jobs WHERE job_id = ?", (_t11_db,))
+print("T11 PASS: download-jobs list — live job re-attach, org isolation, interrupted surfacing with progress")
 
 print("\nALL TESTS PASSED")

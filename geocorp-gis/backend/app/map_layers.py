@@ -1793,6 +1793,28 @@ def _execute_extent_download(
         ]
         mb_conn.executemany("INSERT INTO metadata VALUES (?, ?)", meta_rows)
 
+        # Resume after an outage: rows the previous run could only fill with a
+        # fallback (parent upscale / placeholder) are deleted so this run
+        # refetches them as real provider tiles.
+        prior_fallback: set[tuple[int, int, int]] = set()
+        try:
+            with get_conn() as dconn:
+                prow = dconn.execute("SELECT coverage_json FROM map_datasets WHERE id = ?", (ds_id,)).fetchone()
+            if prow:
+                for k in (json.loads(prow[0] or "{}").get("fallback_tiles") or [])[:50000]:
+                    try:
+                        prior_fallback.add((int(k[0]), int(k[1]), int(k[2])))
+                    except Exception:
+                        continue
+        except Exception:
+            prior_fallback = set()
+        if prior_fallback:
+            mb_conn.executemany(
+                "DELETE FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?",
+                [(tz, tx, _xyz_to_tms_y(tz, ty)) for tz, tx, ty in prior_fallback],
+            )
+            mb_conn.commit()
+
         # Duplicate detection: load existing (z, x, tms_y) keys so incremental updates / resumes skip already-downloaded tiles
         existing_keys = set(mb_conn.execute("SELECT zoom_level, tile_column, tile_row FROM tiles").fetchall())
 
@@ -1806,6 +1828,21 @@ def _execute_extent_download(
         expected_tiles = sum(len(v) for v in tiles_by_zoom.values())
         # Tiles whose live fetch failed are deferred to the repair phase below
         pending_retry: list[tuple[int, int, int]] = []
+        # XYZ keys currently filled with fallback content (recorded in coverage
+        # so a later run refetches them for real).
+        fallback_keys: set[tuple[int, int, int]] = set()
+
+        # Tiles land in the MBTiles file almost immediately: commit every 20
+        # inserts or 1 second, whichever comes first (plus zoom/final flushes).
+        last_commit_n = 0
+        last_commit_t = time.monotonic()
+
+        def _maybe_commit(force: bool = False) -> None:
+            nonlocal last_commit_n, last_commit_t
+            if force or (completed - last_commit_n >= 20) or (time.monotonic() - last_commit_t >= 1.0):
+                mb_conn.commit()
+                last_commit_n = completed
+                last_commit_t = time.monotonic()
 
         # Progress is throttled: the job API is polled by clients anyway, and
         # skipping most per-tile callbacks removes lock contention between the
@@ -1836,8 +1873,10 @@ def _execute_extent_download(
             upscaled = _upscale_from_parent_tile(mb_conn, tz, x, y_xyz, fmt)
             if upscaled:
                 upscaled_from_parent += 1
+                fallback_keys.add((tz, x, y_xyz))
                 return upscaled
             rendered_fallback += 1
+            fallback_keys.add((tz, x, y_xyz))
             return _render_fallback_raster_tile(body.provider, tz, x, y_xyz, fmt)
 
         def _fetch_one(item: tuple[int, int, int]) -> tuple[int, int, int, bytes | None, bool, bool, bool]:
@@ -1915,16 +1954,16 @@ def _execute_extent_download(
                         z_completed += 1
                         downloaded_bytes += len(tile_bytes)
                         _insert_tile(tz, x, y_xyz, tile_bytes)
-                        if completed % 250 == 0:
-                            mb_conn.commit()
+                        _maybe_commit()
                         _report(tz, z_completed, len(z_tiles))
-                mb_conn.commit()
+                _maybe_commit(force=True)
 
             # ------------------------------------------------------------------
             # Repair phase: re-fetch every failed tile in multiple rounds with
             # backoff until the pyramid is complete (nothing silently missing).
             # ------------------------------------------------------------------
             max_repair_rounds = 3
+            outage_mode = False
             still_pending = pending_retry
             for rnd in range(max_repair_rounds):
                 if not still_pending:
@@ -1958,15 +1997,24 @@ def _execute_extent_download(
                         completed += 1
                         downloaded_bytes += len(raw)
                         _insert_tile(tz, x, y_xyz, raw)
-                        if completed % 250 == 0:
-                            mb_conn.commit()
+                        _maybe_commit()
                     else:
                         round_failed.append((tz, x, y_xyz))
                     _report(body.max_zoom, completed, expected_tiles)
-                mb_conn.commit()
+                _maybe_commit(force=True)
+                all_failed_round = len(round_failed) == len(still_pending)
                 still_pending = round_failed
+                if still_pending and all_failed_round and len(still_pending) >= 10 and not outage_mode:
+                    # Everything still pending failed this round — almost certainly a
+                    # connectivity outage, not bad tiles. Keep the job alive with
+                    # longer backoff so it resumes by itself when the internet returns.
+                    outage_mode = True
+                    max_repair_rounds = 8
                 if still_pending and rnd < max_repair_rounds - 1:
-                    time.sleep(0.75 * (rnd + 1))
+                    if outage_mode:
+                        time.sleep(min(30.0, 2.0 * (2 ** rnd)))
+                    else:
+                        time.sleep(0.75 * (rnd + 1))
 
             # Tiles the provider never served after all repair rounds: upscale or placeholder
             # (native-only mode intentionally leaves them absent so gaps stay visible).
@@ -1977,7 +2025,7 @@ def _execute_extent_download(
                 completed += 1
                 downloaded_bytes += len(tile_bytes)
                 _insert_tile(tz, x, y_xyz, tile_bytes)
-            mb_conn.commit()
+            _maybe_commit(force=True)
 
         actual_tile_count = mb_conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
         missing_tiles = max(0, expected_tiles - actual_tile_count)
@@ -1990,6 +2038,9 @@ def _execute_extent_download(
         "minzoom": body.min_zoom,
         "maxzoom": body.max_zoom,
         "zoom_levels": body.zoom_levels,  # None = full range; else the user's per-zoom selection
+        # XYZ keys filled with fallback content this run — the next run deletes
+        # and refetches them so an interrupted download resumes with real tiles.
+        "fallback_tiles": [[z, x, y] for z, x, y in sorted(fallback_keys)][:50000],
         "bounds": [west, south, east, north],
         "crs": "EPSG:3857",
         "tile_format": fmt,
@@ -2145,6 +2196,7 @@ def start_download_job(body: DownloadExtentReq, ctx: dict = Depends(get_auth_con
             "job_id": job_id,
             "dataset_id": ds_id,
             "org_id": ctx["org_id"],
+            "name": body.name,
             "status": "running",
             "save_path": target_path,
             "total_tiles": total_tiles,
@@ -2227,6 +2279,45 @@ def start_download_job(body: DownloadExtentReq, ctx: dict = Depends(get_auth_con
     threading.Thread(target=_run, daemon=True).start()
     with DOWNLOAD_JOBS_LOCK:
         return {k: v for k, v in DOWNLOAD_JOBS[job_id].items() if k != "_control"}
+
+
+@router.get("/map-datasets/download-jobs")
+def list_download_jobs(ctx: dict = Depends(get_auth_context)):
+    """Active jobs for this organization — used to re-attach the progress UI after a page refresh."""
+    jobs: list[dict] = []
+    with DOWNLOAD_JOBS_LOCK:
+        for job in DOWNLOAD_JOBS.values():
+            if job.get("org_id") == ctx["org_id"] and job.get("status") in ("running", "paused"):
+                jobs.append({k: v for k, v in job.items() if k != "_control"})
+    live_ids = {j["job_id"] for j in jobs}
+    # Jobs persisted as running/paused whose thread is gone (server restarted).
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT job_id, state_json, payload_json FROM download_jobs WHERE organization_id = ? AND status IN ('running','paused')",
+            (ctx["org_id"],),
+        ).fetchall()
+    for row in rows:
+        if row[0] in live_ids:
+            continue
+        state = json.loads(row[1] or "{}")
+        payload = json.loads(row[2] or "{}")
+        state["status"] = "interrupted"
+        state["name"] = state.get("name") or payload.get("name") or "Download"
+        state["error"] = (
+            "The server restarted while this download was running. "
+            "Click Download again to resume — already-downloaded tiles are kept."
+        )
+        jobs.append(state)
+        # Persist the transition so a dead row surfaces once, not forever.
+        try:
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE download_jobs SET status = 'interrupted', updated_at = ? WHERE job_id = ?",
+                    (now_iso(), row[0]),
+                )
+        except Exception:
+            pass
+    return {"jobs": jobs}
 
 
 @router.get("/map-datasets/download-jobs/{job_id}")
@@ -2418,6 +2509,20 @@ def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_aut
 
     try:
         mb_conn = sqlite3.connect(mbtiles_path)
+        # Resume after an outage: rows the previous run could only fill with a
+        # fallback (upscale / placeholder) are deleted so they get refetched.
+        prior_fb: set[tuple[int, int, int]] = set()
+        for k in (coverage.get("fallback_tiles") or [])[:50000]:
+            try:
+                prior_fb.add((int(k[0]), int(k[1]), int(k[2])))
+            except Exception:
+                continue
+        if prior_fb:
+            mb_conn.executemany(
+                "DELETE FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?",
+                [(tz, tx, _xyz_to_tms_y(tz, ty)) for tz, tx, ty in prior_fb],
+            )
+            mb_conn.commit()
         existing = set(mb_conn.execute("SELECT zoom_level, tile_column, tile_row FROM tiles").fetchall())
         mb_conn.close()
     except Exception as e:
@@ -2482,6 +2587,7 @@ def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_aut
     def _run():
         filled = 0
         bytes_acc = 0
+        filled_keys: set[tuple[int, int, int]] = set()
         try:
             pending = list(missing)
             mb_conn = sqlite3.connect(mbtiles_path)
@@ -2519,6 +2625,7 @@ def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_aut
                                     (tz, tx, _xyz_to_tms_y(tz, ty_xyz), sqlite3.Binary(raw)),
                                 )
                                 filled += 1
+                                filled_keys.add((tz, tx, ty_xyz))
                                 bytes_acc += len(raw)
                                 if filled % 100 == 0:
                                     mb_conn.commit()
@@ -2548,6 +2655,10 @@ def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_aut
             report["filled"] = filled
             report["still_missing"] = len(pending)
             report["tile_count"] = actual
+            if prior_fb:
+                # Drop fallback keys this run successfully refetched; keep the rest
+                # so a later pass keeps trying them.
+                coverage["fallback_tiles"] = [[z, x, y] for z, x, y in sorted(prior_fb - filled_keys)][:50000]
             _finalize_complete_mbtiles(body.dataset_id, ctx, mbtiles_path, coverage, report)
             with get_conn() as conn:
                 row2 = conn.execute("SELECT * FROM map_datasets WHERE id = ? AND organization_id = ?", (body.dataset_id, ctx["org_id"])).fetchone()
