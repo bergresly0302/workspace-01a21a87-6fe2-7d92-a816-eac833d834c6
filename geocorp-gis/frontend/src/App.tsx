@@ -953,7 +953,7 @@ export function App() {
                 setCapturedExtentBounds(bounds);
                 setCapturedBoundaryGeoJson(poly);
                 setTab('layers');
-                showToast('Geographic extent captured from map');
+                showToast('Layout saved — extent applied to the download form and drawn on the map');
               }}
               onEditCompany={(c) => { setEditingCompany(c); setPickedCoords(null); setModalOpen(true); }}
               onDeleteCompany={handleDeleteCompany}

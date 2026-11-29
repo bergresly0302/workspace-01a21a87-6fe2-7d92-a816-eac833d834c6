@@ -260,14 +260,17 @@ Open **http://localhost:5173**, sign in as `admin@geocorp.io` / `admin123`, then
    * **Outline on the map:** the active extent is drawn live on the Map tab — a dashed
      emerald rectangle for typed bounds, or the actual polygon when you draw/paste a boundary.
      Use **Draw / Pick on Map** to click vertices (3+ = polygon, fewer = viewport), then click
-     the green **“Save outline to download form”** button in the draw banner — that is the
-     button that saves the layout (it applies the extent to the download form and draws the
-     outline on the map). The outline stays visible until you change the extent or hit **Clear**.
-   * **Zoom validation:** values outside **0–22** (or Minimum > Maximum) pause the estimate and
-     downloads and show a red explanation right under the zoom inputs — the Web-Mercator tile
-     pyramid simply has no levels beyond z22. Very large *valid* zoom ranges over big extents
-     can exceed free disk space; the dedicated button then says so explicitly (lower Max Zoom
-     or exclude levels). Per-provider native caps: Google z22 · Esri/OSM z19 · terrain z15.
+     the green **“Save outline to download form”** button — it appears **twice** while drawing:
+     in the top toolbar *and* as a large floating button at the bottom-center of the map (both
+     do the same thing: apply the extent to the download form, draw the outline, and return to
+     the Layers tab). The outline stays visible until you change the extent or hit **Clear**.
+   * **Zoom validation & large zooms:** typing a value outside **0–22** auto-clamps it on blur
+     (e.g. 30 → 22) with a blue note explaining the tile-pyramid limit; a red box appears while
+     the range is mid-edit invalid (Minimum > Maximum). The **Download button stays active**
+     for any valid range — if the estimate exceeds free disk you get an explicit confirm dialog
+     (size vs. free space) instead of a greyed-out button, and the server still refuses
+     genuinely oversized downloads with a clear 507 error. Per-provider native caps:
+     Google z22 · Esri/OSM z19 · terrain z15.
 4. In the green *Dedicated Download* panel, **choose the Google layer** and click **Download**:
 
    | Google layer | Tile source | Exact output file (no suffix) | Format |

@@ -754,18 +754,54 @@ export const MapPage: React.FC<Props> = ({
       )}
 
       {extentDrawMode && (
-        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-1000 flex flex-wrap items-center gap-2.5 px-4 py-2 rounded-full bg-emerald-700 text-white shadow-xl text-xs font-semibold">
-          <Square className="w-4 h-4" />
-          {t('extentDrawHint')} ({drawPoints.length} {t('extentDrawPts')})
-          <button
-            onClick={finishBoundaryDraw}
-            title={lang === 'ar' ? 'حفظ التخطيط وتطبيقه على نموذج التنزيل وإظهاره على الخريطة' : 'Saves the layout, applies it to the download form and draws it on the map'}
-            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white text-emerald-800 font-bold cursor-pointer"
-          >
-            <Check className="w-3.5 h-3.5" /> {t('extentDrawSave')} ({drawPoints.length >= 3 ? t('extentDrawPolygon') : t('extentDrawViewport')})
-          </button>
-          <button onClick={() => { setDrawPoints([]); onCancelExtentDraw(); }} className="underline cursor-pointer">{t('extentDrawCancel')}</button>
-        </div>
+        <>
+          {/* Drawing toolbar (top) — hint + Save */}
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-1000 flex flex-wrap items-center gap-2.5 px-4 py-2 rounded-full bg-emerald-700 text-white shadow-xl text-xs font-semibold">
+            <Square className="w-4 h-4" />
+            {t('extentDrawHint')} ({drawPoints.length} {t('extentDrawPts')})
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); finishBoundaryDraw(); }}
+              title={lang === 'ar' ? 'حفظ التخطيط وتطبيقه على نموذج التنزيل وإظهاره على الخريطة' : 'Saves the layout, applies it to the download form and draws it on the map'}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-white text-emerald-800 font-extrabold text-sm shadow-lg cursor-pointer hover:bg-emerald-50 active:scale-95 transition"
+            >
+              <Check className="w-4 h-4" /> {t('extentDrawSave')} ({drawPoints.length >= 3 ? t('extentDrawPolygon') : t('extentDrawViewport')})
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); setDrawPoints([]); onCancelExtentDraw(); }}
+              className="underline cursor-pointer"
+            >
+              {t('extentDrawCancel')}
+            </button>
+          </div>
+
+          {/* Second Save action (bottom-center) — always visible while drawing */}
+          <div className="absolute bottom-12 left-1/2 -translate-x-1/2 z-1000 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-white/95 dark:bg-slate-900/95 border-2 border-emerald-500 shadow-2xl">
+            <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 font-mono-tabular">
+              {t('extentDrawPts')}: {drawPoints.length}
+            </span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); finishBoundaryDraw(); }}
+              title={lang === 'ar' ? 'حفظ التخطيط وتطبيقه على نموذج التنزيل وإظهاره على الخريطة' : 'Saves the layout, applies it to the download form and draws it on the map'}
+              className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-lg cursor-pointer active:scale-95 transition"
+            >
+              <Check className="w-4 h-4" /> {t('extentDrawSave')}
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); setDrawPoints([]); onCancelExtentDraw(); }}
+              className="text-xs font-semibold text-slate-500 dark:text-slate-400 underline cursor-pointer"
+            >
+              {t('extentDrawCancel')}
+            </button>
+          </div>
+        </>
       )}
 
       {!extentDrawMode && extentOutline && (

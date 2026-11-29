@@ -380,6 +380,22 @@ export const MapLayersPage: React.FC<Props> = ({
     : Array.from({ length: maxZoom - minZoom + 1 }, (_, i) => minZoom + i).filter((z) => zoomToggles[z] !== false);
   const allZoomsEnabled = !zoomInvalid && enabledZooms.length === maxZoom - minZoom + 1;
   const zoomsKey = enabledZooms.join(',');
+  // Shown after an out-of-range zoom entry is auto-clamped on blur (e.g. 30 → 22).
+  const [clampNote, setClampNote] = useState('');
+  const clampZoomInput = (raw: string, setRaw: (v: string) => void) => {
+    if (raw.trim() === '') return;
+    const v = Number(raw);
+    if (!Number.isFinite(v)) return;
+    const c = Math.min(22, Math.max(0, Math.trunc(v)));
+    if (String(c) !== raw) {
+      setRaw(String(c));
+      setClampNote(
+        lang === 'ar'
+          ? `تم تقييد التكبير إلى z${c} — هرم البلاطات ينتهي عند z22 (القيم الأكبر غير موجودة).`
+          : `Zoom clamped to z${c} — the tile pyramid ends at z22 (larger values don't exist).`,
+      );
+    }
+  };
   const [tileFormat, setTileFormat] = useState<'png' | 'jpg'>('png');
   const [boundaryText, setBoundaryText] = useState(
     customBoundaryGeoJson ? JSON.stringify(customBoundaryGeoJson, null, 2) : ''
@@ -389,6 +405,7 @@ export const MapLayersPage: React.FC<Props> = ({
     estimated_bytes: number;
     within_limit: boolean;
     max_single_file_zoom?: number;
+    free_disk_bytes?: number;
     per_zoom?: { zoom: number; tile_count: number }[];
     enabled_zooms?: number[];
   } | null>(null);
@@ -618,6 +635,14 @@ export const MapLayersPage: React.FC<Props> = ({
   const handleDownloadExtent = async () => {
     setDlError('');
     setDlSuccess(null);
+    if (estimate && !estimate.within_limit) {
+      const ok = window.confirm(
+        lang === 'ar'
+          ? `الحجم المقدّر ${formatBytes(estimate.estimated_bytes)} يتجاوز المساحة الحرة ${formatBytes(estimate.free_disk_bytes ?? 0)}. قد يرفض الخادم التنزيل إن لم يتسع. هل تريد المتابعة؟`
+          : `Estimated size ${formatBytes(estimate.estimated_bytes)} exceeds free disk ${formatBytes(estimate.free_disk_bytes ?? 0)}. The server may reject the download if it does not fit. Continue anyway?`,
+      );
+      if (!ok) return;
+    }
     let parsedBoundary: Record<string, unknown> | null = null;
     if (boundaryText.trim()) {
       try {
@@ -662,6 +687,14 @@ export const MapLayersPage: React.FC<Props> = ({
   const handleDedicatedSatelliteDownload = async () => {
     setDlError('');
     setDlSuccess(null);
+    if (estimate && !estimate.within_limit) {
+      const ok = window.confirm(
+        lang === 'ar'
+          ? `الحجم المقدّر ${formatBytes(estimate.estimated_bytes)} يتجاوز المساحة الحرة ${formatBytes(estimate.free_disk_bytes ?? 0)}. قد يرفض الخادم التنزيل إن لم يتسع. هل تريد المتابعة؟`
+          : `Estimated size ${formatBytes(estimate.estimated_bytes)} exceeds free disk ${formatBytes(estimate.free_disk_bytes ?? 0)}. The server may reject the download if it does not fit. Continue anyway?`,
+      );
+      if (!ok) return;
+    }
     let parsedBoundary: Record<string, unknown> | null = null;
     if (boundaryText.trim()) {
       try {
@@ -1423,6 +1456,7 @@ export const MapLayersPage: React.FC<Props> = ({
                     className={`${inputCls} font-mono-tabular`}
                     value={minZoomStr}
                     onChange={(e) => setMinZoomStr(e.target.value)}
+                    onBlur={() => clampZoomInput(minZoomStr, setMinZoomStr)}
                   />
                 </div>
                 <div>
@@ -1458,6 +1492,7 @@ export const MapLayersPage: React.FC<Props> = ({
                     className={`${inputCls} font-mono-tabular`}
                     value={maxZoomStr}
                     onChange={(e) => setMaxZoomStr(e.target.value)}
+                    onBlur={() => clampZoomInput(maxZoomStr, setMaxZoomStr)}
                   />
                   {layerZoomSummary && (
                     <div className="mt-1.5 flex flex-wrap gap-1 text-[10px]">
@@ -1497,6 +1532,14 @@ export const MapLayersPage: React.FC<Props> = ({
               {zoomInvalid && (
                 <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-300 font-medium">
                   {t('zoomInvalidMsg')}
+                </div>
+              )}
+              {!zoomInvalid && clampNote && (
+                <div className="p-3 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 text-xs text-sky-800 dark:text-sky-300 font-medium flex items-center justify-between gap-3">
+                  <span>{clampNote}</span>
+                  <button type="button" className="underline cursor-pointer font-semibold shrink-0" onClick={() => setClampNote('')}>
+                    {t('extentOutlineClear')}
+                  </button>
                 </div>
               )}
 
@@ -1983,7 +2026,7 @@ export const MapLayersPage: React.FC<Props> = ({
                 <Button
                   variant="primary"
                   loading={downloading}
-                  disabled={zoomInvalid || enabledZooms.length === 0 || (!!estimate && !estimate.within_limit)}
+                  disabled={zoomInvalid || enabledZooms.length === 0}
                   icon={<Satellite className="w-4 h-4" />}
                   onClick={handleDedicatedSatelliteDownload}
                 >
@@ -1993,9 +2036,16 @@ export const MapLayersPage: React.FC<Props> = ({
                   {t('satPackSavesTo')}: {saveDir}/{satPackCfg.file}
                 </span>
               </div>
-              {(enabledZooms.length === 0 || (!!estimate && !estimate.within_limit)) && (
+              {enabledZooms.length === 0 && (
                 <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
-                  {enabledZooms.length === 0 ? t('zoomPausedNoLevels') : t('zoomPausedDisk')}
+                  {t('zoomPausedNoLevels')}
+                </div>
+              )}
+              {!!estimate && !estimate.within_limit && enabledZooms.length > 0 && (
+                <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                  {lang === 'ar'
+                    ? 'تنزيل كبير — سيُطلب منك التأكيد قبل المتابعة (قد يرفض الخادم إن تجاوزت المساحة الحرة).'
+                    : 'Large download — you will be asked to confirm before proceeding (the server may reject it if it exceeds free disk).'}
                 </div>
               )}
             </div>
