@@ -33,6 +33,7 @@ interface Props {
     north: number;
     min_zoom: number;
     max_zoom: number;
+    zoom_levels?: number[];
     tile_format: string;
     custom_boundary?: Record<string, unknown> | null;
     imagery_date?: string;
@@ -65,7 +66,16 @@ interface Props {
     north: number;
     min_zoom: number;
     max_zoom: number;
-  }) => Promise<{ tile_count: number; estimated_bytes: number; within_limit: boolean; max_single_file_zoom?: number; free_disk_bytes?: number }>;
+    zoom_levels?: number[];
+  }) => Promise<{
+    tile_count: number;
+    estimated_bytes: number;
+    within_limit: boolean;
+    max_single_file_zoom?: number;
+    free_disk_bytes?: number;
+    per_zoom?: { zoom: number; tile_count: number }[];
+    enabled_zooms?: number[];
+  }>;
   onProbeMaxZoom: (payload: {
     west: number;
     south: number;
@@ -187,6 +197,10 @@ interface Props {
   }>;
   onZoomToLayer: (ds: MapDataset) => void;
   onPickExtentOnMap: () => void;
+  onExtentOutlineChange?: (
+    bounds: { west: number; south: number; east: number; north: number } | null,
+    geojson: Record<string, unknown> | null,
+  ) => void;
 }
 
 // Global tile pyramid reference (full world): [zoom, tiles across, total tiles]
@@ -288,6 +302,7 @@ export const MapLayersPage: React.FC<Props> = ({
   onCompleteMbtiles,
   onZoomToLayer,
   onPickExtentOnMap,
+  onExtentOutlineChange,
 }) => {
   const [subTab, setSubTab] = useState<'layers' | 'import' | 'download'>('layers');
   const [saveDirInput, setSaveDirInput] = useState(saveDir);
@@ -343,11 +358,40 @@ export const MapLayersPage: React.FC<Props> = ({
   const maxZoom = maxZoomStr.trim() === '' ? NaN : Math.trunc(Number(maxZoomStr));
   const zoomInvalid =
     Number.isNaN(minZoom) || Number.isNaN(maxZoom) || minZoom < 0 || maxZoom > 22 || minZoom > maxZoom;
+  // Per-zoom tile selection: enabled[z] === false excludes that level from estimate + download.
+  const [zoomToggles, setZoomToggles] = useState<Record<number, boolean>>({});
+  useEffect(() => {
+    if (zoomInvalid) {
+      setZoomToggles({});
+      return;
+    }
+    setZoomToggles((prev) => {
+      const next: Record<number, boolean> = {};
+      let changed = Object.keys(prev).length !== maxZoom - minZoom + 1;
+      for (let z = minZoom; z <= maxZoom; z++) {
+        next[z] = prev[z] ?? true;
+        if (!(z in prev)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [minZoom, maxZoom, zoomInvalid]);
+  const enabledZooms = zoomInvalid
+    ? []
+    : Array.from({ length: maxZoom - minZoom + 1 }, (_, i) => minZoom + i).filter((z) => zoomToggles[z] !== false);
+  const allZoomsEnabled = !zoomInvalid && enabledZooms.length === maxZoom - minZoom + 1;
+  const zoomsKey = enabledZooms.join(',');
   const [tileFormat, setTileFormat] = useState<'png' | 'jpg'>('png');
   const [boundaryText, setBoundaryText] = useState(
     customBoundaryGeoJson ? JSON.stringify(customBoundaryGeoJson, null, 2) : ''
   );
-  const [estimate, setEstimate] = useState<{ tile_count: number; estimated_bytes: number; within_limit: boolean; max_single_file_zoom?: number } | null>(null);
+  const [estimate, setEstimate] = useState<{
+    tile_count: number;
+    estimated_bytes: number;
+    within_limit: boolean;
+    max_single_file_zoom?: number;
+    per_zoom?: { zoom: number; tile_count: number }[];
+    enabled_zooms?: number[];
+  } | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [exportingImage, setExportingImage] = useState(false);
   const [bundlingAll, setBundlingAll] = useState(false);
@@ -476,13 +520,37 @@ export const MapLayersPage: React.FC<Props> = ({
     }
   }, [customBoundaryGeoJson]);
 
+  // Keep the persistent map outline in sync with the active extent + boundary selection.
+  useEffect(() => {
+    if (!onExtentOutlineChange) return;
+    if (zoomInvalid || [west, south, east, north].some((v) => Number.isNaN(v))) return; // transient input — keep last outline
+    let geo: Record<string, unknown> | null = null;
+    if (boundaryText.trim()) {
+      try {
+        geo = JSON.parse(boundaryText);
+      } catch {
+        geo = null;
+      }
+    }
+    onExtentOutlineChange({ west, south, east, north }, geo);
+  }, [west, south, east, north, boundaryText, zoomInvalid, onExtentOutlineChange]);
+
   useEffect(() => {
     if ([west, south, east, north].some((v) => Number.isNaN(v)) || zoomInvalid) {
       setEstimate(null);
       return;
     }
     let cancelled = false;
-    onEstimateExtent({ west, south, east, north, min_zoom: minZoom, max_zoom: maxZoom })
+    const enabledList = zoomsKey === '' ? [] : zoomsKey.split(',').map(Number);
+    onEstimateExtent({
+      west,
+      south,
+      east,
+      north,
+      min_zoom: minZoom,
+      max_zoom: maxZoom,
+      ...(allZoomsEnabled ? {} : { zoom_levels: enabledList }),
+    })
       .then((res) => {
         if (cancelled) return;
         setEstimate(res);
@@ -496,7 +564,7 @@ export const MapLayersPage: React.FC<Props> = ({
       })
       .catch(() => { if (!cancelled) setEstimate(null); });
     return () => { cancelled = true; };
-  }, [west, south, east, north, minZoom, maxZoom, zoomInvalid, onEstimateExtent, onCountryPlan]);
+  }, [west, south, east, north, minZoom, maxZoom, zoomInvalid, zoomsKey, allZoomsEnabled, onEstimateExtent, onCountryPlan]);
 
   const selectedProviderMeta = PROVIDERS.find((p) => p.id === provider) || PROVIDERS[0];
 
@@ -572,6 +640,7 @@ export const MapLayersPage: React.FC<Props> = ({
         north,
         min_zoom: minZoom,
         max_zoom: maxZoom,
+        ...(allZoomsEnabled ? {} : { zoom_levels: enabledZooms }),
         tile_format: tileFormat,
         custom_boundary: parsedBoundary,
         imagery_date: imageryDate.trim(),
@@ -615,6 +684,7 @@ export const MapLayersPage: React.FC<Props> = ({
         north,
         min_zoom: minZoom,
         max_zoom: maxZoom,
+        ...(allZoomsEnabled ? {} : { zoom_levels: enabledZooms }),
         tile_format: satPackCfg.format,
         custom_boundary: parsedBoundary,
         imagery_date: imageryDate.trim(),
@@ -1424,6 +1494,79 @@ export const MapLayersPage: React.FC<Props> = ({
                 </div>
               </div>
 
+              {/* Per-zoom tile selection — include/exclude each level of the pyramid */}
+              {!zoomInvalid && (
+                <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      {t('zoomLevelsTitle')}
+                      <span className="ml-2 font-mono-tabular font-normal text-slate-500">
+                        {enabledZooms.length}/{maxZoom - minZoom + 1} · {estimate ? estimate.tile_count.toLocaleString() : '—'} {t('tilesWord')}
+                      </span>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900 cursor-pointer"
+                        onClick={() =>
+                          setZoomToggles(() => {
+                            const next: Record<number, boolean> = {};
+                            for (let z = minZoom; z <= maxZoom; z++) next[z] = true;
+                            return next;
+                          })
+                        }
+                      >
+                        {t('zoomLevelsAll')}
+                      </button>
+                      <button
+                        type="button"
+                        className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 cursor-pointer"
+                        onClick={() =>
+                          setZoomToggles(() => {
+                            const next: Record<number, boolean> = {};
+                            for (let z = minZoom; z <= maxZoom; z++) next[z] = false;
+                            return next;
+                          })
+                        }
+                      >
+                        {t('zoomLevelsNone')}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Array.from({ length: maxZoom - minZoom + 1 }, (_, i) => minZoom + i).map((z) => {
+                      const on = zoomToggles[z] !== false;
+                      const cnt = estimate?.per_zoom?.find((p) => p.zoom === z)?.tile_count;
+                      return (
+                        <button
+                          key={z}
+                          type="button"
+                          title={cnt != null ? `z${z}: ${cnt.toLocaleString()} ${t('tilesWord')}` : `z${z}`}
+                          onClick={() => setZoomToggles((prev) => ({ ...prev, [z]: !(prev[z] ?? true) }))}
+                          className={`px-2 py-1 rounded-lg border text-[11px] font-mono-tabular cursor-pointer transition-colors ${
+                            on
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 font-semibold'
+                              : 'bg-slate-100/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 line-through'
+                          }`}
+                        >
+                          z{z}
+                          {cnt != null && (
+                            <span className={`ml-1 ${on ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-400'}`}>
+                              {cnt >= 1000 ? `${(cnt / 1000).toFixed(cnt >= 100000 ? 0 : 1)}k` : cnt}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {enabledZooms.length === 0 && (
+                    <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                      {lang === 'ar' ? 'اختر مستوى تكبير واحد على الأقل قبل التنزيل.' : 'Select at least one zoom level before downloading.'}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
                   <label className="block text-xs font-semibold mb-1">{t('imageryDateLabel')}</label>
@@ -1834,7 +1977,7 @@ export const MapLayersPage: React.FC<Props> = ({
                 <Button
                   variant="primary"
                   loading={downloading}
-                  disabled={zoomInvalid || (!!estimate && !estimate.within_limit)}
+                  disabled={zoomInvalid || enabledZooms.length === 0 || (!!estimate && !estimate.within_limit)}
                   icon={<Satellite className="w-4 h-4" />}
                   onClick={handleDedicatedSatelliteDownload}
                 >
@@ -2017,7 +2160,7 @@ export const MapLayersPage: React.FC<Props> = ({
               <Button
                 variant="secondary"
                 loading={downloading}
-                disabled={zoomInvalid}
+                disabled={zoomInvalid || enabledZooms.length === 0}
                 icon={<Download className="w-4 h-4" />}
                 onClick={handleDownloadExtent}
               >

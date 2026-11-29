@@ -337,4 +337,56 @@ assert len(set(_t8_ids.values())) == 3, "T8 FAIL: each layer selection must map 
 print("T8 PASS: google_satellite/roadmap/hybrid URLs (lyrs=s/m/y, z22) + exact files "
       "02_Satellite_Imagery / 02_Roads_Streets / 02_Hybrid_Imagery with distinct dataset ids")
 
+# ---------------------------------------------------------------------------
+# T9: per-zoom tile selection — estimate totals + download/complete filtering
+# ---------------------------------------------------------------------------
+_est_full = ml.ExtentEstimateReq(west=WEST, south=SOUTH, east=EAST, north=NORTH, min_zoom=MIN_Z, max_zoom=MAX_Z)
+_est_full_res = ml.estimate_extent(_est_full)
+assert [r["zoom"] for r in _est_full_res["per_zoom"]] == list(range(MIN_Z, MAX_Z + 1)), "T9 FAIL: per_zoom must cover the full range"
+_z3_count = next(r["tile_count"] for r in _est_full_res["per_zoom"] if r["zoom"] == 3)
+_est_z3 = ml.estimate_extent(ml.ExtentEstimateReq(
+    west=WEST, south=SOUTH, east=EAST, north=NORTH, min_zoom=MIN_Z, max_zoom=MAX_Z, zoom_levels=[3],
+))
+assert _est_z3["tile_count"] == _z3_count, f"T9 FAIL: z3-only total {_est_z3['tile_count']} != {_z3_count}"
+assert _est_z3["tile_count"] < _est_full_res["tile_count"], "T9 FAIL: selecting one zoom must reduce the total"
+_est_none = ml.estimate_extent(ml.ExtentEstimateReq(
+    west=WEST, south=SOUTH, east=EAST, north=NORTH, min_zoom=MIN_Z, max_zoom=MAX_Z, zoom_levels=[],
+))
+assert _est_none["tile_count"] == 0 and _est_none["per_zoom"], "T9 FAIL: empty selection -> 0 total but per-level counts remain"
+
+# Download only the enabled level (z3) of the z0..z4 range into a fresh MBTiles
+_t9_body = DownloadExtentReq(
+    name="T9_PerZoom", provider="google_satellite", layer_content="satellite",
+    west=WEST, south=SOUTH, east=EAST, north=NORTH,
+    min_zoom=MIN_Z, max_zoom=MAX_Z, zoom_levels=[3],
+    tile_format="jpg", native_only=True,
+)
+_t9_job = ml.start_download_job(_t9_body, CTX)
+_t9 = _wait_job(_t9_job["job_id"])
+assert _t9["status"] == "completed", f"T9 FAIL: {_t9['status']} err={_t9.get('error')}"
+_t9_path = _t9["save_path"]
+_t9_expected = len(tiles_by_zoom[3])
+_t9_zooms = {r[0] for r in sqlite3.connect(_t9_path).execute("SELECT DISTINCT zoom_level FROM tiles")}
+_t9_rows = sqlite3.connect(_t9_path).execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+assert _t9_zooms == {3}, f"T9 FAIL: mbtiles zooms {_t9_zooms} != {{3}}"
+assert _t9_rows == _t9_expected, f"T9 FAIL: rows {_t9_rows} != z3 count {_t9_expected}"
+assert _t9["dataset"]["coverage"].get("zoom_levels") == [3], "T9 FAIL: coverage must persist zoom_levels"
+assert [zl["z"] for zl in _t9["zoom_layers"]] == [3], f"T9 FAIL: progress zoom_layers {_t9['zoom_levels']}"
+
+# Punch a z3 hole -> complete-mbtiles must refill ONLY the enabled level
+_conn9 = sqlite3.connect(_t9_path)
+_hole9 = _conn9.execute("SELECT zoom_level, tile_column, tile_row FROM tiles LIMIT 1").fetchone()
+_conn9.execute("DELETE FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?", _hole9)
+_conn9.commit()
+_conn9.close()
+_c9 = ml.start_complete_mbtiles(ml.CompleteMbtilesReq(dataset_id=_t9["dataset"]["id"]), CTX)
+_c9j = _wait_job(_c9["job_id"])
+assert _c9j["status"] == "completed", f"T9 FAIL: complete {_c9j['status']} err={_c9j.get('error')}"
+_t9_zooms2 = {r[0] for r in sqlite3.connect(_t9_path).execute("SELECT DISTINCT zoom_level FROM tiles")}
+_t9_rows2 = sqlite3.connect(_t9_path).execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+assert _t9_zooms2 == {3}, f"T9 FAIL: complete added other zooms: {_t9_zooms2}"
+assert _t9_rows2 == _t9_expected, f"T9 FAIL: complete rows {_t9_rows2} != {_t9_expected}"
+print(f"T9 PASS: zoom_levels selection — estimate z3-only={_z3_count}, download kept only z3 "
+      f"({_t9_rows} tiles), complete refilled the hole without touching z0-z2/z4")
+
 print("\nALL TESTS PASSED")

@@ -75,6 +75,20 @@ export function App() {
   const [capturedExtentBounds, setCapturedExtentBounds] = useState<{ west: number; south: number; east: number; north: number } | null>(null);
   const [capturedBoundaryGeoJson, setCapturedBoundaryGeoJson] = useState<Record<string, unknown> | null>(null);
 
+  // Single source of truth for the persistent map outline: MapLayersPage pushes its
+  // active extent/boundary here; MapPage renders it (rectangle or polygon).
+  const handleExtentOutlineChange = useCallback(
+    (bounds: { west: number; south: number; east: number; north: number } | null, geojson: Record<string, unknown> | null) => {
+      setCapturedExtentBounds((prev) => (prev && bounds && JSON.stringify(prev) === JSON.stringify(bounds) ? prev : bounds));
+      setCapturedBoundaryGeoJson((prev) => (JSON.stringify(prev) === JSON.stringify(geojson) ? prev : geojson));
+    },
+    [],
+  );
+  const clearExtentOutline = useCallback(() => {
+    setCapturedExtentBounds(null);
+    setCapturedBoundaryGeoJson(null);
+  }, []);
+
   // Offline & Sync state
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [syncQueue, setSyncQueue] = useState<SyncOp[]>([]);
@@ -924,6 +938,8 @@ export function App() {
               isOffline={isOffline}
               focusBounds={focusBounds}
               onClearFocusBounds={() => setFocusBounds(null)}
+              extentOutline={capturedExtentBounds ? { bounds: capturedExtentBounds, geojson: capturedBoundaryGeoJson } : null}
+              onClearExtentOutline={clearExtentOutline}
               pickModeActive={pickModeActive}
               onTogglePickMode={setPickModeActive}
               onPickedCoordinates={(coords) => {
@@ -1553,6 +1569,7 @@ export function App() {
                 setTab('map');
                 showToast('Click vertices on the map to draw boundary, or click Use Extent');
               }}
+              onExtentOutlineChange={handleExtentOutlineChange}
             />
           )}
 

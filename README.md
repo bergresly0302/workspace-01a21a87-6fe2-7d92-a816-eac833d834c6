@@ -200,7 +200,7 @@ python tests/test_tile_repair.py
   config, so it never touches your `app.db` or download settings.
 * Covers: retry/backoff + Google `mt0–mt3` host rotation, download repair phase,
   `complete-mbtiles` gap filling, idempotency, image re-encode, exact-filename resolution,
-  dedicated download + resume, Google layer selection (8 test cases).
+  dedicated download + resume, Google layer selection, per-zoom selection (9 test cases).
 
 ---
 
@@ -253,6 +253,14 @@ Open **http://localhost:5173**, sign in as `admin@geocorp.io` / `admin123`, then
    paste a Google Maps coordinate, or **Draw / Pick on Map**; optionally paste a GeoJSON boundary.
 3. Set **Minimum/Maximum Zoom** (0–22). Read the live estimate in the green panel —
    lower Max Zoom if the tile count warning appears.
+   * **Per-zoom tile selection:** below the zoom inputs, tap any `zN` chip to **exclude that
+     level** from the download (chips show each level's tile count; use *All levels* / *None*).
+     The estimate, download, resume and *Complete Missing Tiles* all honor the selection —
+     excluded levels are never fetched.
+   * **Outline on the map:** the active extent is drawn live on the Map tab — a dashed
+     emerald rectangle for typed bounds, or the actual polygon when you draw/paste a boundary.
+     Use **Draw / Pick on Map** to click vertices (3+ = polygon, fewer = viewport), then
+     *Use Extent*; the outline stays visible until you change the extent or hit **Clear**.
 4. In the green *Dedicated Download* panel, **choose the Google layer** and click **Download**:
 
    | Google layer | Tile source | Exact output file (no suffix) | Format |

@@ -387,9 +387,19 @@ def _tile_hits_rings(z: int, x: int, y: int, rings: list[list[list[float]]]) -> 
     return False
 
 
-def _count_bbox_tiles(west: float, south: float, east: float, north: float, min_z: int, max_z: int) -> int:
+def _effective_zooms(min_z: int, max_z: int, zoom_levels: list[int] | None) -> list[int]:
+    """Zoom levels to actually fetch: the full range, or an explicit user selection."""
+    if zoom_levels is None:
+        return list(range(min_z, max_z + 1))
+    return sorted({int(z) for z in zoom_levels if min_z <= int(z) <= max_z})
+
+
+def _count_bbox_tiles(
+    west: float, south: float, east: float, north: float, min_z: int, max_z: int,
+    zoom_levels: list[int] | None = None,
+) -> int:
     total = 0
-    for z in range(min_z, max_z + 1):
+    for z in _effective_zooms(min_z, max_z, zoom_levels):
         x1, y1 = _lonlat_to_tile(west, north, z)
         x2, y2 = _lonlat_to_tile(east, south, z)
         total += (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1)
@@ -674,6 +684,7 @@ class ExtentEstimateReq(BaseModel):
     north: float
     min_zoom: int = 2
     max_zoom: int = 6
+    zoom_levels: list[int] | None = None  # explicit per-zoom selection (None = full range)
 
 
 class DownloadExtentReq(BaseModel):
@@ -687,6 +698,7 @@ class DownloadExtentReq(BaseModel):
     north: float
     min_zoom: int = 2
     max_zoom: int = 5
+    zoom_levels: list[int] | None = None  # explicit per-zoom selection (None = full range)
     tile_format: str = "png"  # png | jpg
     custom_boundary: dict | None = None
     imagery_date: str = ""
@@ -1571,6 +1583,10 @@ def plan_country_download(body: CountryPlanReq):
 def estimate_extent(body: ExtentEstimateReq):
     if body.min_zoom < 0 or body.max_zoom > 22 or body.min_zoom > body.max_zoom:
         raise HTTPException(status_code=422, detail="Zoom levels must be 0..22 and min_zoom <= max_zoom")
+    if body.zoom_levels is not None and any(int(z) < 0 or int(z) > 22 for z in body.zoom_levels):
+        raise HTTPException(status_code=422, detail="Zoom levels must be 0..22")
+    # An empty zoom_levels list is allowed here: totals become 0 while per-level counts
+    # still come back so the UI can render the chips. (Downloads reject empty selections.)
     west = max(-180.0, min(180.0, body.west))
     east = max(-180.0, min(180.0, body.east))
     south = max(-85.05112878, min(85.05112878, body.south))
@@ -1578,10 +1594,17 @@ def estimate_extent(body: ExtentEstimateReq):
     if west >= east or south >= north:
         raise HTTPException(status_code=422, detail="Invalid geographic extent: ensure West < East and South < North")
 
-    total = _count_bbox_tiles(west, south, east, north, body.min_zoom, body.max_zoom)
+    enabled = _effective_zooms(body.min_zoom, body.max_zoom, body.zoom_levels)
+    # Per-level counts cover the FULL range (so the UI can show counts on excluded levels too);
+    # the total only sums the enabled selection.
+    per_zoom = [
+        {"zoom": z, "tile_count": _count_bbox_tiles(west, south, east, north, z, z)}
+        for z in range(body.min_zoom, body.max_zoom + 1)
+    ]
+    total = sum(row["tile_count"] for row in per_zoom if row["zoom"] in set(enabled))
     max_single_zoom = body.min_zoom
-    for z in range(body.min_zoom, 23):
-        if _count_bbox_tiles(west, south, east, north, body.min_zoom, z) <= 250000:
+    for z in range(body.min_zoom, 23) if enabled else []:
+        if _count_bbox_tiles(west, south, east, north, body.min_zoom, z, body.zoom_levels) <= 250000:
             max_single_zoom = z
         else:
             break
@@ -1593,6 +1616,8 @@ def estimate_extent(body: ExtentEstimateReq):
         "tms_ordering": True,
         "within_limit": total * 14000 < shutil.disk_usage(get_save_dir()).free,
         "max_single_file_zoom": max_single_zoom,
+        "per_zoom": per_zoom,
+        "enabled_zooms": enabled,
     }
 
 
@@ -1846,6 +1871,7 @@ def _execute_extent_download(
     coverage = {
         "minzoom": body.min_zoom,
         "maxzoom": body.max_zoom,
+        "zoom_levels": body.zoom_levels,  # None = full range; else the user's per-zoom selection
         "bounds": [west, south, east, north],
         "crs": "EPSG:3857",
         "tile_format": fmt,
@@ -1973,6 +1999,13 @@ def start_download_job(body: DownloadExtentReq, ctx: dict = Depends(get_auth_con
             raise HTTPException(status_code=422, detail=f"Invalid custom boundary CRS/geometry: {e}")
 
     tiles_by_zoom = _enumerate_xyz_tiles_by_zoom(west, south, east, north, body.min_zoom, body.max_zoom, body.custom_boundary)
+    if body.zoom_levels is not None:
+        if not body.zoom_levels:
+            raise HTTPException(status_code=422, detail="No zoom levels selected — include at least one level")
+        enabled_z = set(_effective_zooms(body.min_zoom, body.max_zoom, body.zoom_levels))
+        tiles_by_zoom = {z: lst for z, lst in tiles_by_zoom.items() if z in enabled_z}
+        if not tiles_by_zoom:
+            raise HTTPException(status_code=422, detail="Selected zoom levels fall outside the min/max range")
     total_tiles = sum(len(v) for v in tiles_by_zoom.values())
     save_dir = get_save_dir()
     free_bytes = shutil.disk_usage(save_dir).free
@@ -2006,6 +2039,7 @@ def start_download_job(body: DownloadExtentReq, ctx: dict = Depends(get_auth_con
             "current_zoom": body.min_zoom,
             "min_zoom": body.min_zoom,
             "max_zoom": body.max_zoom,
+            "zoom_levels": body.zoom_levels,
             "zoom_layers": zoom_layers,
             "dataset": None,
             "error": None,
@@ -2155,6 +2189,13 @@ def download_extent_to_mbtiles(body: DownloadExtentReq, ctx: dict = Depends(get_
             raise HTTPException(status_code=422, detail=f"Invalid custom boundary CRS/geometry: {e}")
 
     tiles_by_zoom = _enumerate_xyz_tiles_by_zoom(west, south, east, north, body.min_zoom, body.max_zoom, body.custom_boundary)
+    if body.zoom_levels is not None:
+        if not body.zoom_levels:
+            raise HTTPException(status_code=422, detail="No zoom levels selected — include at least one level")
+        enabled_z = set(_effective_zooms(body.min_zoom, body.max_zoom, body.zoom_levels))
+        tiles_by_zoom = {z: lst for z, lst in tiles_by_zoom.items() if z in enabled_z}
+        if not tiles_by_zoom:
+            raise HTTPException(status_code=422, detail="Selected zoom levels fall outside the min/max range")
     ds_id, target_path = _resolve_download_target(body, get_save_dir())
     return _execute_extent_download(body, ctx, target_path, ds_id, tiles_by_zoom)
 
@@ -2250,6 +2291,11 @@ def start_complete_mbtiles(body: CompleteMbtilesReq, ctx: dict = Depends(get_aut
         }.get(lc, "google_satellite")
 
     tiles_by_zoom = _enumerate_xyz_tiles_by_zoom(west, south, east, north, min_zoom, max_zoom, boundary or None)
+    # Respect the original per-zoom selection: never fetch levels the user excluded.
+    cov_zoom_levels = coverage.get("zoom_levels")
+    if isinstance(cov_zoom_levels, list) and cov_zoom_levels:
+        enabled_z = set(_effective_zooms(min_zoom, max_zoom, [int(z) for z in cov_zoom_levels]))
+        tiles_by_zoom = {z: lst for z, lst in tiles_by_zoom.items() if z in enabled_z}
     expected_tiles = sum(len(v) for v in tiles_by_zoom.values())
 
     try:
