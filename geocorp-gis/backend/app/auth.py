@@ -1,10 +1,12 @@
-import hmac
-import hashlib
 import base64
+import hashlib
+import hmac
 import json
 import os
 import time
-from fastapi import Header, Query, HTTPException, Request
+
+from fastapi import Header, HTTPException, Query, Request
+
 from .db import get_conn
 
 SECRET = os.environ.get("JWT_SECRET", "geocorp-dev-secret-change-in-prod").encode()

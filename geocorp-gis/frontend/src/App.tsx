@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   LayoutDashboard, Map as MapIcon, Building2, FileSliders, RefreshCw,
   Database, Shield, Settings, LogOut, Menu, X, Plus, Sun, Moon, Wifi, WifiOff, Globe2, Layers, Languages
@@ -74,6 +74,20 @@ export function App() {
   const [extentDrawMode, setExtentDrawMode] = useState(false);
   const [capturedExtentBounds, setCapturedExtentBounds] = useState<{ west: number; south: number; east: number; north: number } | null>(null);
   const [capturedBoundaryGeoJson, setCapturedBoundaryGeoJson] = useState<Record<string, unknown> | null>(null);
+
+  // Single source of truth for the persistent map outline: MapLayersPage pushes its
+  // active extent/boundary here; MapPage renders it (rectangle or polygon).
+  const handleExtentOutlineChange = useCallback(
+    (bounds: { west: number; south: number; east: number; north: number } | null, geojson: Record<string, unknown> | null) => {
+      setCapturedExtentBounds((prev) => (prev && bounds && JSON.stringify(prev) === JSON.stringify(bounds) ? prev : bounds));
+      setCapturedBoundaryGeoJson((prev) => (JSON.stringify(prev) === JSON.stringify(geojson) ? prev : geojson));
+    },
+    [],
+  );
+  const clearExtentOutline = useCallback(() => {
+    setCapturedExtentBounds(null);
+    setCapturedBoundaryGeoJson(null);
+  }, []);
 
   // Offline & Sync state
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
@@ -571,6 +585,124 @@ export function App() {
   ];
 
   const activeForm = forms.find((f) => f.id === activeFormId) || forms[0] || null;
+
+  // Save a finished server-side file into the user's browser Downloads.
+  const saveFileToBrowser = async (filename: string): Promise<boolean> => {
+    if (!session || !filename) return false;
+    try {
+      const dlRes = await fetch(`/api/v1/map-datasets/download-saved-file?filename=${encodeURIComponent(filename)}`, {
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          'X-Auth-Token': session.token,
+          'X-Organization-Id': session.activeOrgId,
+        },
+      });
+      if (!dlRes.ok) return false;
+      const blob = await dlRes.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // Page refresh wipes the progress banner even though the server job keeps
+  // running — re-attach to any active/interrupted job on mount.
+  const rehydrateRef = useRef(false);
+  useEffect(() => {
+    if (!session) {
+      rehydrateRef.current = false;
+      return;
+    }
+    if (rehydrateRef.current) return;
+    rehydrateRef.current = true;
+    let stopped = false;
+    type JobState = {
+      job_id: string;
+      name?: string;
+      status: string;
+      save_path: string;
+      total_tiles: number;
+      completed_tiles: number;
+      downloaded_bytes: number;
+      percent: number;
+      elapsed_seconds: number;
+      eta_seconds: number | null;
+      current_zoom: number;
+      min_zoom: number;
+      max_zoom: number;
+      zoom_layers: { z: number; total: number; completed: number; status: 'pending' | 'downloading' | 'done' }[];
+      error?: string | null;
+      dataset?: MapDataset | null;
+    };
+    const toProgress = (j: JobState, status: DownloadProgressInfo['status']) => ({
+      jobId: status === 'running' || status === 'paused' ? j.job_id : undefined,
+      label: j.name || 'Download',
+      savePath: j.save_path || '',
+      percent: j.percent ?? 0,
+      downloadedBytes: j.downloaded_bytes ?? 0,
+      completedTiles: j.completed_tiles,
+      totalTiles: j.total_tiles,
+      currentZoom: j.current_zoom,
+      minZoom: j.min_zoom,
+      maxZoom: j.max_zoom,
+      zoomLayers: j.zoom_layers,
+      elapsedSeconds: j.elapsed_seconds ?? 0,
+      etaSeconds: j.eta_seconds ?? null,
+      status,
+      error: j.error,
+    });
+    (async () => {
+      try {
+        const res = await apiFetch<{ jobs: JobState[] }>('/map-datasets/download-jobs', session);
+        const live = res.jobs.find((j) => j.status === 'running' || j.status === 'paused');
+        const interrupted = res.jobs.find((j) => j.status === 'interrupted');
+        const job = live || interrupted;
+        if (!job || stopped) return;
+        if (!live) {
+          setDownloadProgress(toProgress(job, 'failed'));
+          return;
+        }
+        setDownloadProgress(toProgress(job, job.status === 'paused' ? 'paused' : 'running'));
+        while (!stopped) {
+          await new Promise((r) => setTimeout(r, 500));
+          const j = await apiFetch<JobState>(`/map-datasets/download-jobs/${job.job_id}`, session);
+          if (stopped) break;
+          const status: DownloadProgressInfo['status'] =
+            j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled' || j.status === 'paused'
+              ? j.status
+              : 'running';
+          setDownloadProgress(toProgress(j, status));
+          if (status !== 'running' && status !== 'paused') {
+            if (status === 'completed') {
+              try {
+                const fresh = await apiFetch<MapDataset[]>('/map-datasets', session);
+                setMapDatasets(fresh);
+                await offlineStore.saveMapDatasets(fresh);
+              } catch { /* keep the banner even if the refresh fails */ }
+              const fname = (j.dataset?.coverage?.save_path || j.save_path || '').split(/[\\/]/).pop() || '';
+              if (fname && (await saveFileToBrowser(fname))) {
+                showToast(`Saved ${fname} to your browser Downloads`);
+              }
+            }
+            break;
+          }
+        }
+      } catch {
+        /* no active jobs or offline — nothing to re-attach */
+      }
+    })();
+    return () => {
+      stopped = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session]);
+
   const activeOrg = session.organizations.find((o) => o.id === session.activeOrgId);
 
   const handleDownloadCompleteMap = async (payload: {
@@ -924,6 +1056,8 @@ export function App() {
               isOffline={isOffline}
               focusBounds={focusBounds}
               onClearFocusBounds={() => setFocusBounds(null)}
+              extentOutline={capturedExtentBounds ? { bounds: capturedExtentBounds, geojson: capturedBoundaryGeoJson } : null}
+              onClearExtentOutline={clearExtentOutline}
               pickModeActive={pickModeActive}
               onTogglePickMode={setPickModeActive}
               onPickedCoordinates={(coords) => {
@@ -937,7 +1071,7 @@ export function App() {
                 setCapturedExtentBounds(bounds);
                 setCapturedBoundaryGeoJson(poly);
                 setTab('layers');
-                showToast('Geographic extent captured from map');
+                showToast('Layout saved — extent applied to the download form and drawn on the map');
               }}
               onEditCompany={(c) => { setEditingCompany(c); setPickedCoords(null); setModalOpen(true); }}
               onDeleteCompany={handleDeleteCompany}
@@ -1155,7 +1289,15 @@ export function App() {
                   const cached = await cacheTilesForDataset(finalDataset, session);
                   finalDataset.offline_cached_tiles = cached;
                 }
-                showToast(`Download complete! Saved to ${finalDataset.coverage?.save_path || started.save_path}`);
+                const missingNow = finalDataset.coverage?.missing_tiles ?? 0;
+                const savedPath = finalDataset.coverage?.save_path || started.save_path;
+                const savedName = savedPath.split(/[\\/]/).pop() || '';
+                const alsoToBrowser = savedName ? await saveFileToBrowser(savedName) : false;
+                showToast(
+                  missingNow > 0
+                    ? `Download finished with ${missingNow} missing tiles — run "Complete Missing Tiles" to fill the gaps. ${savedPath}${alsoToBrowser ? ' · and to your browser Downloads' : ''}`
+                    : `Download complete! ${savedPath}${alsoToBrowser ? ' · and to your browser Downloads' : ''}`
+                );
                 return finalDataset;
               }}
               onGenerateHybridSuite={async (payload) => {
@@ -1229,7 +1371,12 @@ export function App() {
                         await cacheTilesForDataset(ds, session).catch(() => {});
                       }
                     }
-                    showToast(`Hybrid Suite generated (${(job.datasets || []).length} layers) in ${job.save_path}`);
+                    const suiteMissing = (job.datasets || []).reduce((n, d) => n + (d.coverage?.missing_tiles ?? 0), 0);
+                    showToast(
+                      suiteMissing > 0
+                        ? `Hybrid Suite generated (${(job.datasets || []).length} layers) with ${suiteMissing} missing tiles — run "Complete Missing Tiles" to fill the gaps. Saved in ${job.save_path}`
+                        : `Hybrid Suite generated (${(job.datasets || []).length} layers) in ${job.save_path}`
+                    );
                     break;
                   }
                 }
@@ -1442,6 +1589,96 @@ export function App() {
                 setMapDatasets((p) => p.map((d) => (d.id === ds.id ? { ...d, offline_cached_tiles: 0 } : d)));
                 showToast(`Cleared browser offline tile cache for "${ds.name}"`);
               }}
+              onCompleteMbtiles={async (ds) => {
+                type RepairReport = {
+                  expected: number;
+                  present_before: number;
+                  missing_before: number;
+                  filled: number;
+                  still_missing: number;
+                  tile_count: number;
+                };
+                const started = await apiFetch<{
+                  job_id: string;
+                  status: 'running' | 'paused' | 'cancelled' | 'completed' | 'failed';
+                  total_tiles: number;
+                  save_path: string;
+                  repair_report?: RepairReport;
+                }>('/map-datasets/complete-mbtiles', session, {
+                  method: 'POST',
+                  body: JSON.stringify({ dataset_id: ds.id }),
+                });
+
+                setDownloadProgress({
+                  jobId: started.job_id,
+                  label: `${ds.name} — Complete Missing Tiles`,
+                  savePath: started.save_path,
+                  percent: 0,
+                  downloadedBytes: 0,
+                  completedTiles: 0,
+                  totalTiles: started.total_tiles,
+                  currentZoom: ds.coverage?.minzoom,
+                  minZoom: ds.coverage?.minzoom,
+                  maxZoom: ds.coverage?.maxzoom,
+                  elapsedSeconds: 0,
+                  etaSeconds: null,
+                  status: 'running',
+                });
+
+                let report = started.repair_report;
+                while (true) {
+                  await new Promise((r) => setTimeout(r, 350));
+                  const job = await apiFetch<{
+                    status: 'running' | 'paused' | 'cancelled' | 'completed' | 'failed';
+                    percent: number;
+                    downloaded_bytes: number;
+                    completed_tiles: number;
+                    total_tiles: number;
+                    elapsed_seconds: number;
+                    eta_seconds: number | null;
+                    error: string | null;
+                    repair_report?: RepairReport;
+                  }>(`/map-datasets/download-jobs/${started.job_id}`, session);
+                  setDownloadProgress((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          percent: job.percent,
+                          downloadedBytes: job.downloaded_bytes,
+                          completedTiles: job.completed_tiles,
+                          totalTiles: job.total_tiles,
+                          elapsedSeconds: job.elapsed_seconds,
+                          etaSeconds: job.eta_seconds,
+                          status: job.status,
+                          error: job.error,
+                        }
+                      : prev
+                  );
+                  if (job.status === 'failed' || job.status === 'cancelled') {
+                    setDownloadProgress(null);
+                    throw new Error(job.error || `Tile completion ${job.status}`);
+                  }
+                  if (job.status === 'completed') {
+                    report = job.repair_report ?? report;
+                    break;
+                  }
+                }
+
+                const fresh = await apiFetch<MapDataset[]>('/map-datasets', session);
+                setMapDatasets(fresh);
+                await offlineStore.saveMapDatasets(fresh);
+                setDownloadProgress(null);
+                const r = report;
+                if (r) {
+                  showToast(
+                    r.missing_before === 0
+                      ? `"${ds.name}" is already complete — ${r.tile_count} tiles verified`
+                      : `Filled ${r.filled} of ${r.missing_before} missing tiles — ${r.still_missing} still missing (${r.tile_count} total tiles)`
+                  );
+                  return r;
+                }
+                return { expected: 0, present_before: 0, missing_before: 0, filled: 0, still_missing: 0, tile_count: 0 };
+              }}
               onZoomToLayer={(ds) => {
                 if (ds.coverage?.bounds && ds.coverage.bounds.length === 4) {
                   setFocusBounds(ds.coverage.bounds as [number, number, number, number]);
@@ -1453,6 +1690,7 @@ export function App() {
                 setTab('map');
                 showToast('Click vertices on the map to draw boundary, or click Use Extent');
               }}
+              onExtentOutlineChange={handleExtentOutlineChange}
             />
           )}
 

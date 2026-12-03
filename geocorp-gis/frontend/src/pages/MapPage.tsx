@@ -28,6 +28,11 @@ interface Props {
     bounds: { west: number; south: number; east: number; north: number },
     polygonGeoJson: Record<string, unknown> | null
   ) => void;
+  extentOutline: {
+    bounds: { west: number; south: number; east: number; north: number } | null;
+    geojson: Record<string, unknown> | null;
+  } | null;
+  onClearExtentOutline: () => void;
   onEditCompany: (company: Company) => void;
   onDeleteCompany: (id: string) => void;
   onOpenAddCompany: () => void;
@@ -206,6 +211,8 @@ export const MapPage: React.FC<Props> = ({
   extentDrawMode,
   onCancelExtentDraw,
   onCompleteExtentDraw,
+  extentOutline,
+  onClearExtentOutline,
   onEditCompany,
   onDeleteCompany,
   onOpenAddCompany,
@@ -225,6 +232,7 @@ export const MapPage: React.FC<Props> = ({
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
   const measureLayerRef = useRef<L.LayerGroup | null>(null);
   const drawLayerRef = useRef<L.LayerGroup | null>(null);
+  const outlineLayerRef = useRef<L.LayerGroup | null>(null);
 
   const [query, setQuery] = useState('');
   const [catFilter, setCatFilter] = useState('ALL');
@@ -290,6 +298,7 @@ export const MapPage: React.FC<Props> = ({
     markersLayerRef.current = L.layerGroup().addTo(map);
     measureLayerRef.current = L.layerGroup().addTo(map);
     drawLayerRef.current = L.layerGroup().addTo(map);
+    outlineLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
     return () => {
@@ -643,6 +652,42 @@ export const MapPage: React.FC<Props> = ({
     }
   }, [drawPoints]);
 
+  // Persistent outline of the active download extent (polygon if drawn/pasted, else bbox rectangle).
+  // Hidden while a new draw is in progress so the live preview stays clean.
+  useEffect(() => {
+    const layer = outlineLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (extentDrawMode || !extentOutline) return;
+    const { bounds, geojson } = extentOutline;
+    if (geojson) {
+      try {
+        // Runtime accepts path style props; @types/leaflet's GeoJSONOptions omits them.
+        const outlineStyle: L.PathOptions = {
+          color: '#059669',
+          weight: 2.5,
+          dashArray: '8 6',
+          fillColor: '#10B981',
+          fillOpacity: 0.08,
+          interactive: false,
+        };
+        L.geoJSON(geojson as unknown as Parameters<typeof L.geoJSON>[0], outlineStyle).addTo(layer);
+        return;
+      } catch {
+        // invalid GeoJSON — fall through to the bounding rectangle
+      }
+    }
+    if (bounds) {
+      L.rectangle(
+        [
+          [bounds.south, bounds.west],
+          [bounds.north, bounds.east],
+        ],
+        { color: '#059669', weight: 2, dashArray: '8 6', fill: false, interactive: false },
+      ).addTo(layer);
+    }
+  }, [extentOutline, extentDrawMode]);
+
   const totalDistanceKm = useMemo(() => {
     let sum = 0;
     for (let i = 1; i < measurePoints.length; i++) {
@@ -709,13 +754,63 @@ export const MapPage: React.FC<Props> = ({
       )}
 
       {extentDrawMode && (
-        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-1000 flex flex-wrap items-center gap-2.5 px-4 py-2 rounded-full bg-emerald-700 text-white shadow-xl text-xs font-semibold">
-          <Square className="w-4 h-4" />
-          Click vertices to draw a custom boundary ({drawPoints.length} pts)
-          <button onClick={finishBoundaryDraw} className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white text-emerald-800 font-bold cursor-pointer">
-            <Check className="w-3.5 h-3.5" /> Use Extent ({drawPoints.length >= 3 ? 'Polygon' : 'Viewport'})
+        <>
+          {/* Drawing toolbar (top) — hint + Save */}
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-1000 flex flex-wrap items-center gap-2.5 px-4 py-2 rounded-full bg-emerald-700 text-white shadow-xl text-xs font-semibold">
+            <Square className="w-4 h-4" />
+            {t('extentDrawHint')} ({drawPoints.length} {t('extentDrawPts')})
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); finishBoundaryDraw(); }}
+              title={lang === 'ar' ? 'حفظ التخطيط وتطبيقه على نموذج التنزيل وإظهاره على الخريطة' : 'Saves the layout, applies it to the download form and draws it on the map'}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-white text-emerald-800 font-extrabold text-sm shadow-lg cursor-pointer hover:bg-emerald-50 active:scale-95 transition"
+            >
+              <Check className="w-4 h-4" /> {t('extentDrawSave')} ({drawPoints.length >= 3 ? t('extentDrawPolygon') : t('extentDrawViewport')})
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); setDrawPoints([]); onCancelExtentDraw(); }}
+              className="underline cursor-pointer"
+            >
+              {t('extentDrawCancel')}
+            </button>
+          </div>
+
+          {/* Second Save action (bottom-center) — always visible while drawing */}
+          <div className="absolute bottom-12 left-1/2 -translate-x-1/2 z-1000 flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-white/95 dark:bg-slate-900/95 border-2 border-emerald-500 shadow-2xl">
+            <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 font-mono-tabular">
+              {t('extentDrawPts')}: {drawPoints.length}
+            </span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); finishBoundaryDraw(); }}
+              title={lang === 'ar' ? 'حفظ التخطيط وتطبيقه على نموذج التنزيل وإظهاره على الخريطة' : 'Saves the layout, applies it to the download form and draws it on the map'}
+              className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-lg cursor-pointer active:scale-95 transition"
+            >
+              <Check className="w-4 h-4" /> {t('extentDrawSave')}
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); setDrawPoints([]); onCancelExtentDraw(); }}
+              className="text-xs font-semibold text-slate-500 dark:text-slate-400 underline cursor-pointer"
+            >
+              {t('extentDrawCancel')}
+            </button>
+          </div>
+        </>
+      )}
+
+      {!extentDrawMode && extentOutline && (
+        <div className="absolute top-14 right-4 z-1000 flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/95 dark:bg-slate-900/95 border border-emerald-400 dark:border-emerald-700 shadow-lg text-[11px] font-semibold text-emerald-800 dark:text-emerald-200">
+          <Square className="w-3.5 h-3.5" />
+          {t('extentOutlineLabel')}
+          <button onClick={onClearExtentOutline} className="underline cursor-pointer font-normal text-slate-500 dark:text-slate-400">
+            {t('extentOutlineClear')}
           </button>
-          <button onClick={() => { setDrawPoints([]); onCancelExtentDraw(); }} className="underline cursor-pointer">Cancel</button>
         </div>
       )}
 
@@ -878,7 +973,14 @@ export const MapPage: React.FC<Props> = ({
               await onDownloadFullBundle({
                 name: `Site_${liveLat.toFixed(5)}_${liveLon.toFixed(5)}`,
                 provider: isOffline ? 'geocorp_offline' : basemap,
-                layer_content: basemap.includes('terrain') || basemap.includes('topo') || basemap === 'aws_terrarium' ? 'terrain' : 'satellite',
+                layer_content:
+                  basemap.includes('terrain') || basemap.includes('topo') || basemap === 'aws_terrarium'
+                    ? 'terrain'
+                    : basemap === 'google_roadmap' || basemap === 'osm'
+                      ? 'roadmap'
+                      : basemap === 'google_hybrid'
+                        ? 'hybrid'
+                        : 'satellite',
                 custom_tile_url: '',
                 west: b.west,
                 south: b.south,

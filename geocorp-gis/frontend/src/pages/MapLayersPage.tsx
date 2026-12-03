@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   Layers, Upload, Download, Trash2, Eye, EyeOff, MapPin, Globe,
   Mountain, Satellite, Info, CheckCircle2, AlertTriangle, Compass, FolderOpen, Clock,
-  Pause, Play, XCircle, Sparkles, Search
+  Pause, Play, XCircle, Sparkles, Search, RefreshCw, Database
 } from 'lucide-react';
 import { Button, Card, Badge } from '../components/ui/Primitives';
 import type { Lang, TranslationKey } from '../lib/i18n';
@@ -33,11 +33,13 @@ interface Props {
     north: number;
     min_zoom: number;
     max_zoom: number;
+    zoom_levels?: number[];
     tile_format: string;
     custom_boundary?: Record<string, unknown> | null;
     imagery_date?: string;
     native_only?: boolean;
     update_dataset_id?: string | null;
+    exact_filename?: boolean;
   }) => Promise<MapDataset>;
   onGenerateHybridSuite: (payload: {
     name: string;
@@ -64,7 +66,16 @@ interface Props {
     north: number;
     min_zoom: number;
     max_zoom: number;
-  }) => Promise<{ tile_count: number; estimated_bytes: number; within_limit: boolean; max_single_file_zoom?: number; free_disk_bytes?: number }>;
+    zoom_levels?: number[];
+  }) => Promise<{
+    tile_count: number;
+    estimated_bytes: number;
+    within_limit: boolean;
+    max_single_file_zoom?: number;
+    free_disk_bytes?: number;
+    per_zoom?: { zoom: number; tile_count: number }[];
+    enabled_zooms?: number[];
+  }>;
   onProbeMaxZoom: (payload: {
     west: number;
     south: number;
@@ -176,9 +187,47 @@ interface Props {
   onExportTopoJson: (ds: MapDataset) => Promise<void>;
   onCacheOffline: (ds: MapDataset) => Promise<void>;
   onClearOfflineCache: (ds: MapDataset) => Promise<void>;
+  onCompleteMbtiles: (ds: MapDataset) => Promise<{
+    expected: number;
+    present_before: number;
+    missing_before: number;
+    filled: number;
+    still_missing: number;
+    tile_count: number;
+  }>;
   onZoomToLayer: (ds: MapDataset) => void;
   onPickExtentOnMap: () => void;
+  onExtentOutlineChange?: (
+    bounds: { west: number; south: number; east: number; north: number } | null,
+    geojson: Record<string, unknown> | null,
+  ) => void;
 }
+
+// Global tile pyramid reference (full world): [zoom, tiles across, total tiles]
+const SAT_PYRAMID_ROWS: [number, number, number][] = [
+  [0, 1, 1],
+  [1, 2, 4],
+  [2, 4, 16],
+  [3, 8, 64],
+  [4, 16, 256],
+  [5, 32, 1024],
+  [10, 1024, 1048576],
+  [15, 32768, 1073741824],
+  [18, 262144, 68719476736],
+  [20, 1048576, 1099511627776],
+];
+
+// Dedicated pack panel: the three Google Maps layer types the user picks between.
+// Each selection downloads into its own exact file (resume-safe, no _2 suffix).
+const SAT_PACK_LAYERS: Record<
+  'google_satellite' | 'google_roadmap' | 'google_hybrid',
+  { file: string; base: string; content: 'satellite' | 'roadmap' | 'hybrid'; format: 'jpg' | 'png'; en: string; ar: string }
+> = {
+  google_satellite: { file: '02_Satellite_Imagery.mbtiles', base: '02_Satellite_Imagery', content: 'satellite', format: 'jpg', en: 'Satellite Imagery', ar: 'صور الأقمار الصناعية' },
+  google_roadmap: { file: '02_Roads_Streets.mbtiles', base: '02_Roads_Streets', content: 'roadmap', format: 'png', en: 'Roads and Streets', ar: 'الطرق والشوارع' },
+  google_hybrid: { file: '02_Hybrid_Imagery.mbtiles', base: '02_Hybrid_Imagery', content: 'hybrid', format: 'png', en: 'Hybrid (Satellite + Labels)', ar: 'هجين (قمر صناعي + مسميات)' },
+};
+type SatPackLayerId = keyof typeof SAT_PACK_LAYERS;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -207,7 +256,7 @@ const PROVIDERS = [
   { id: 'nasa_gibs_bluemarble', label: 'NASA Blue Marble Next Generation', labelAr: 'ناسا الكرة الزرقاء (Blue Marble)', content: 'satellite', note: 'NASA Earth Observatory Public Domain global satellite mosaic (z0–z8)', noteAr: 'خريطة الأقمار الصناعية العالمية من ناسا (z0–z8)' },
   { id: 'google_satellite', label: 'Google Maps — Satellite Imagery', labelAr: 'خرائط جوجل — صور الأقمار الصناعية', content: 'satellite', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
   { id: 'google_terrain', label: 'Google Maps — Terrain & Elevation', labelAr: 'خرائط جوجل — التضاريس والارتفاعات', content: 'terrain', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
-  { id: 'google_roadmap', label: 'Google Maps — Standard Roadmap', labelAr: 'خرائط جوجل — الطرق والشوارع', content: 'roadmap', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
+  { id: 'google_roadmap', label: 'Google Maps — Roads and Streets', labelAr: 'خرائط جوجل — الطرق والشوارع', content: 'roadmap', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
   { id: 'google_hybrid', label: 'Google Maps — Hybrid (Satellite + Labels)', labelAr: 'خرائط جوجل — هجين (قمر صناعي + مسميات)', content: 'hybrid', note: 'Subject to Google Maps Platform licensing & Terms of Service', noteAr: 'يخضع لترخيص وشروط خدمة منصة خرائط جوجل' },
   { id: 'opentopomap', label: 'OpenTopoMap (Terrain & Contours)', labelAr: 'التضاريس وخطوط الكنتور (OpenTopoMap)', content: 'terrain', note: 'Open geographic source (CC-BY-SA)', noteAr: 'مصدر جغرافي مفتوح (CC-BY-SA)' },
   { id: 'aws_terrarium', label: 'Elevation DEM (Terrarium 30m Raw)', labelAr: 'نموذج الارتفاعات الرقمي الخام (Terrarium 30م)', content: 'terrain', note: 'Numerical RGB-encoded global elevation model (meters)', noteAr: 'نموذج ارتفاعات عالمي رقمي مرمز بالألوان (بالمتر)' },
@@ -250,8 +299,10 @@ export const MapLayersPage: React.FC<Props> = ({
   onExportTopoJson,
   onCacheOffline,
   onClearOfflineCache,
+  onCompleteMbtiles,
   onZoomToLayer,
   onPickExtentOnMap,
+  onExtentOutlineChange,
 }) => {
   const [subTab, setSubTab] = useState<'layers' | 'import' | 'download'>('layers');
   const [saveDirInput, setSaveDirInput] = useState(saveDir);
@@ -267,10 +318,15 @@ export const MapLayersPage: React.FC<Props> = ({
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<MapDataset | null>(null);
   const [importError, setImportError] = useState('');
+  // MBTiles "Complete Missing Tiles" state
+  const [completingId, setCompletingId] = useState<string | null>(null);
+  const [completeError, setCompleteError] = useState('');
+  const mbtilesInputRef = React.useRef<HTMLInputElement>(null);
 
   // Download Extent state
   const [dlName, setDlName] = useState('Europe_Mediterranean_Hybrid');
   const [provider, setProvider] = useState('esri_satellite');
+  const [satPackLayer, setSatPackLayer] = useState<SatPackLayerId>('google_satellite');
   const [customTileUrl, setCustomTileUrl] = useState('');
   const [imageryDate, setImageryDate] = useState('');
   const [nativeOnly, setNativeOnly] = useState(true);
@@ -302,11 +358,57 @@ export const MapLayersPage: React.FC<Props> = ({
   const maxZoom = maxZoomStr.trim() === '' ? NaN : Math.trunc(Number(maxZoomStr));
   const zoomInvalid =
     Number.isNaN(minZoom) || Number.isNaN(maxZoom) || minZoom < 0 || maxZoom > 22 || minZoom > maxZoom;
+  // Per-zoom tile selection: enabled[z] === false excludes that level from estimate + download.
+  const [zoomToggles, setZoomToggles] = useState<Record<number, boolean>>({});
+  useEffect(() => {
+    if (zoomInvalid) {
+      setZoomToggles({});
+      return;
+    }
+    setZoomToggles((prev) => {
+      const next: Record<number, boolean> = {};
+      let changed = Object.keys(prev).length !== maxZoom - minZoom + 1;
+      for (let z = minZoom; z <= maxZoom; z++) {
+        next[z] = prev[z] ?? true;
+        if (!(z in prev)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [minZoom, maxZoom, zoomInvalid]);
+  const enabledZooms = zoomInvalid
+    ? []
+    : Array.from({ length: maxZoom - minZoom + 1 }, (_, i) => minZoom + i).filter((z) => zoomToggles[z] !== false);
+  const allZoomsEnabled = !zoomInvalid && enabledZooms.length === maxZoom - minZoom + 1;
+  const zoomsKey = enabledZooms.join(',');
+  // Shown after an out-of-range zoom entry is auto-clamped on blur (e.g. 30 → 22).
+  const [clampNote, setClampNote] = useState('');
+  const clampZoomInput = (raw: string, setRaw: (v: string) => void) => {
+    if (raw.trim() === '') return;
+    const v = Number(raw);
+    if (!Number.isFinite(v)) return;
+    const c = Math.min(22, Math.max(0, Math.trunc(v)));
+    if (String(c) !== raw) {
+      setRaw(String(c));
+      setClampNote(
+        lang === 'ar'
+          ? `تم تقييد التكبير إلى z${c} — هرم البلاطات ينتهي عند z22 (القيم الأكبر غير موجودة).`
+          : `Zoom clamped to z${c} — the tile pyramid ends at z22 (larger values don't exist).`,
+      );
+    }
+  };
   const [tileFormat, setTileFormat] = useState<'png' | 'jpg'>('png');
   const [boundaryText, setBoundaryText] = useState(
     customBoundaryGeoJson ? JSON.stringify(customBoundaryGeoJson, null, 2) : ''
   );
-  const [estimate, setEstimate] = useState<{ tile_count: number; estimated_bytes: number; within_limit: boolean; max_single_file_zoom?: number } | null>(null);
+  const [estimate, setEstimate] = useState<{
+    tile_count: number;
+    estimated_bytes: number;
+    within_limit: boolean;
+    max_single_file_zoom?: number;
+    free_disk_bytes?: number;
+    per_zoom?: { zoom: number; tile_count: number }[];
+    enabled_zooms?: number[];
+  } | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [exportingImage, setExportingImage] = useState(false);
   const [bundlingAll, setBundlingAll] = useState(false);
@@ -435,13 +537,37 @@ export const MapLayersPage: React.FC<Props> = ({
     }
   }, [customBoundaryGeoJson]);
 
+  // Keep the persistent map outline in sync with the active extent + boundary selection.
+  useEffect(() => {
+    if (!onExtentOutlineChange) return;
+    if (zoomInvalid || [west, south, east, north].some((v) => Number.isNaN(v))) return; // transient input — keep last outline
+    let geo: Record<string, unknown> | null = null;
+    if (boundaryText.trim()) {
+      try {
+        geo = JSON.parse(boundaryText);
+      } catch {
+        geo = null;
+      }
+    }
+    onExtentOutlineChange({ west, south, east, north }, geo);
+  }, [west, south, east, north, boundaryText, zoomInvalid, onExtentOutlineChange]);
+
   useEffect(() => {
     if ([west, south, east, north].some((v) => Number.isNaN(v)) || zoomInvalid) {
       setEstimate(null);
       return;
     }
     let cancelled = false;
-    onEstimateExtent({ west, south, east, north, min_zoom: minZoom, max_zoom: maxZoom })
+    const enabledList = zoomsKey === '' ? [] : zoomsKey.split(',').map(Number);
+    onEstimateExtent({
+      west,
+      south,
+      east,
+      north,
+      min_zoom: minZoom,
+      max_zoom: maxZoom,
+      ...(allZoomsEnabled ? {} : { zoom_levels: enabledList }),
+    })
       .then((res) => {
         if (cancelled) return;
         setEstimate(res);
@@ -455,30 +581,68 @@ export const MapLayersPage: React.FC<Props> = ({
       })
       .catch(() => { if (!cancelled) setEstimate(null); });
     return () => { cancelled = true; };
-  }, [west, south, east, north, minZoom, maxZoom, zoomInvalid, onEstimateExtent, onCountryPlan]);
+  }, [west, south, east, north, minZoom, maxZoom, zoomInvalid, zoomsKey, allZoomsEnabled, onEstimateExtent, onCountryPlan]);
 
   const selectedProviderMeta = PROVIDERS.find((p) => p.id === provider) || PROVIDERS[0];
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, overrideContent?: string) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setImporting(true);
     setImportError('');
     setImportResult(null);
     try {
-      const ds = await onImportLayer(file, importName || file.name.replace(/\.[^.]+$/, ''), importContent);
+      const content = overrideContent || importContent;
+      const ds = await onImportLayer(file, importName || file.name.replace(/\.[^.]+$/, ''), content);
       setImportResult(ds);
       setImportName('');
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Import failed');
     } finally {
       setImporting(false);
+      e.target.value = '';
+    }
+  };
+
+  // Special .mbtiles-only upload button: auto-classify content from the filename
+  // when the user has not picked a classification explicitly.
+  const detectMbtilesContent = (filename: string): string | undefined => {
+    const low = filename.toLowerCase();
+    if (/(^|[_\-\s])(sat|sats|satellite|imagery|aerial|hybrid|photo)/.test(low) || low.includes('imagery')) return 'satellite';
+    if (/(^|[_\-\s])(terrain|relief|topo|elev)/.test(low)) return 'terrain';
+    return undefined;
+  };
+
+  const handleMbtilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const detected = importContent === 'custom' ? detectMbtilesContent(file.name) : undefined;
+    await handleFileUpload(e, detected);
+  };
+
+  const handleCompleteTiles = async (ds: MapDataset) => {
+    setCompleteError('');
+    setCompletingId(ds.id);
+    try {
+      await onCompleteMbtiles(ds);
+    } catch (err) {
+      setCompleteError(err instanceof Error ? err.message : 'Completing missing tiles failed');
+    } finally {
+      setCompletingId(null);
     }
   };
 
   const handleDownloadExtent = async () => {
     setDlError('');
     setDlSuccess(null);
+    if (estimate && !estimate.within_limit) {
+      const ok = window.confirm(
+        lang === 'ar'
+          ? `الحجم المقدّر ${formatBytes(estimate.estimated_bytes)} يتجاوز المساحة الحرة ${formatBytes(estimate.free_disk_bytes ?? 0)}. قد يرفض الخادم التنزيل إن لم يتسع. هل تريد المتابعة؟`
+          : `Estimated size ${formatBytes(estimate.estimated_bytes)} exceeds free disk ${formatBytes(estimate.free_disk_bytes ?? 0)}. The server may reject the download if it does not fit. Continue anyway?`,
+      );
+      if (!ok) return;
+    }
     let parsedBoundary: Record<string, unknown> | null = null;
     if (boundaryText.trim()) {
       try {
@@ -501,6 +665,7 @@ export const MapLayersPage: React.FC<Props> = ({
         north,
         min_zoom: minZoom,
         max_zoom: maxZoom,
+        ...(allZoomsEnabled ? {} : { zoom_levels: enabledZooms }),
         tile_format: tileFormat,
         custom_boundary: parsedBoundary,
         imagery_date: imageryDate.trim(),
@@ -510,6 +675,59 @@ export const MapLayersPage: React.FC<Props> = ({
       setDlSuccess(created);
     } catch (err) {
       setDlError(err instanceof Error ? err.message : 'Download failed');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  // Dedicated button: download every tile of the specified area from the selected
+  // Google layer (Satellite / Roads and Streets / Hybrid) into its exact file
+  // (re-runs resume & fill gaps for that same file).
+  const satPackCfg = SAT_PACK_LAYERS[satPackLayer];
+  const handleDedicatedSatelliteDownload = async () => {
+    setDlError('');
+    setDlSuccess(null);
+    if (estimate && !estimate.within_limit) {
+      const ok = window.confirm(
+        lang === 'ar'
+          ? `الحجم المقدّر ${formatBytes(estimate.estimated_bytes)} يتجاوز المساحة الحرة ${formatBytes(estimate.free_disk_bytes ?? 0)}. قد يرفض الخادم التنزيل إن لم يتسع. هل تريد المتابعة؟`
+          : `Estimated size ${formatBytes(estimate.estimated_bytes)} exceeds free disk ${formatBytes(estimate.free_disk_bytes ?? 0)}. The server may reject the download if it does not fit. Continue anyway?`,
+      );
+      if (!ok) return;
+    }
+    let parsedBoundary: Record<string, unknown> | null = null;
+    if (boundaryText.trim()) {
+      try {
+        parsedBoundary = JSON.parse(boundaryText);
+      } catch {
+        setDlError(lang === 'ar' ? 'يجب أن تكون الحدود المخصصة بصيغة GeoJSON صالحة.' : 'Custom geographic boundary must be valid GeoJSON.');
+        return;
+      }
+    }
+    setDownloading(true);
+    try {
+      const created = await onDownloadExtent({
+        name: satPackCfg.base,
+        provider: satPackLayer,
+        layer_content: satPackCfg.content,
+        custom_tile_url: '',
+        west,
+        south,
+        east,
+        north,
+        min_zoom: minZoom,
+        max_zoom: maxZoom,
+        ...(allZoomsEnabled ? {} : { zoom_levels: enabledZooms }),
+        tile_format: satPackCfg.format,
+        custom_boundary: parsedBoundary,
+        imagery_date: imageryDate.trim(),
+        native_only: nativeOnly,
+        update_dataset_id: null,
+        exact_filename: true,
+      });
+      setDlSuccess(created);
+    } catch (err) {
+      setDlError(err instanceof Error ? err.message : `${satPackCfg.en} download failed`);
     } finally {
       setDownloading(false);
     }
@@ -847,6 +1065,11 @@ export const MapLayersPage: React.FC<Props> = ({
 
       {subTab === 'layers' && (
         <Card title={t('registeredLayersTitle')} subtitle={t('registeredLayersSub')}>
+          {completeError && (
+            <div className="m-4 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" /> {completeError}
+            </div>
+          )}
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {datasets.map((ds) => (
               <div key={ds.id} className="p-4 flex flex-wrap items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
@@ -858,6 +1081,9 @@ export const MapLayersPage: React.FC<Props> = ({
                     <Badge tone={ds.is_active ? 'emerald' : 'slate'}>{ds.is_active ? t('visibleOnMap') : t('hiddenOnMap')}</Badge>
                     {ds.coverage?.crs && <Badge tone="slate">{ds.coverage.crs}</Badge>}
                     {ds.coverage?.tms_ordering && <Badge tone="slate">TMS</Badge>}
+                    {ds.format === 'mbtiles' && (ds.coverage?.missing_tiles ?? 0) > 0 && (
+                      <Badge tone="amber">{ds.coverage.missing_tiles} {t('missingTilesWord')}</Badge>
+                    )}
                     {(ds.offline_cached_tiles ?? 0) > 0 && (
                       <Badge tone="emerald">{t('storedOfflineBrowser')} ({ds.offline_cached_tiles})</Badge>
                     )}
@@ -902,6 +1128,19 @@ export const MapLayersPage: React.FC<Props> = ({
                   <Button size="sm" variant="secondary" icon={<Download className="w-3.5 h-3.5" />} onClick={() => onDownloadDatasetFile(ds)}>
                     {t('download')}
                   </Button>
+                  {ds.format === 'mbtiles' && ds.coverage?.tile_format !== 'pbf' && ds.coverage?.tile_format !== 'mvt' && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={<RefreshCw className="w-3.5 h-3.5" />}
+                      loading={completingId === ds.id}
+                      disabled={completingId !== null && completingId !== ds.id}
+                      title={t('completeTilesHint')}
+                      onClick={() => handleCompleteTiles(ds)}
+                    >
+                      {completingId === ds.id ? t('completeTilesBusy') : t('completeTilesBtn')}
+                    </Button>
+                  )}
                   {ds.format !== 'mbtiles' && ds.format !== 'pmtiles' && (
                     <Button size="sm" variant="ghost" onClick={() => onExportTopoJson(ds)}>
                       TopoJSON
@@ -939,6 +1178,26 @@ export const MapLayersPage: React.FC<Props> = ({
                   <option value="terrain">{lang === 'ar' ? 'التضاريس والطوبوغرافيا (MBTiles)' : 'Terrain & Topography (MBTiles)'}</option>
                 </select>
               </div>
+            </div>
+
+            {/* Special MBTiles-only upload button (raster SQLite packages: EPSG:3857 · TMS · PNG/JPEG) */}
+            <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-violet-50/60 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-900">
+              <Button
+                variant="primary"
+                loading={importing}
+                icon={<Database className="w-4 h-4" />}
+                onClick={() => mbtilesInputRef.current?.click()}
+              >
+                {t('uploadMbtilesBtn')}
+              </Button>
+              <span className="text-xs text-violet-800 dark:text-violet-300">{t('uploadMbtilesHint')}</span>
+              <input
+                ref={mbtilesInputRef}
+                type="file"
+                accept=".mbtiles"
+                onChange={handleMbtilesUpload}
+                className="hidden"
+              />
             </div>
 
             <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-8 hover:border-blue-500 transition cursor-pointer bg-slate-50/50 dark:bg-slate-800/30">
@@ -1197,6 +1456,7 @@ export const MapLayersPage: React.FC<Props> = ({
                     className={`${inputCls} font-mono-tabular`}
                     value={minZoomStr}
                     onChange={(e) => setMinZoomStr(e.target.value)}
+                    onBlur={() => clampZoomInput(minZoomStr, setMinZoomStr)}
                   />
                 </div>
                 <div>
@@ -1232,6 +1492,7 @@ export const MapLayersPage: React.FC<Props> = ({
                     className={`${inputCls} font-mono-tabular`}
                     value={maxZoomStr}
                     onChange={(e) => setMaxZoomStr(e.target.value)}
+                    onBlur={() => clampZoomInput(maxZoomStr, setMaxZoomStr)}
                   />
                   {layerZoomSummary && (
                     <div className="mt-1.5 flex flex-wrap gap-1 text-[10px]">
@@ -1267,6 +1528,93 @@ export const MapLayersPage: React.FC<Props> = ({
                   </select>
                 </div>
               </div>
+
+              {zoomInvalid && (
+                <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-300 font-medium">
+                  {t('zoomInvalidMsg')}
+                </div>
+              )}
+              {!zoomInvalid && clampNote && (
+                <div className="p-3 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 text-xs text-sky-800 dark:text-sky-300 font-medium flex items-center justify-between gap-3">
+                  <span>{clampNote}</span>
+                  <button type="button" className="underline cursor-pointer font-semibold shrink-0" onClick={() => setClampNote('')}>
+                    {t('extentOutlineClear')}
+                  </button>
+                </div>
+              )}
+
+              {/* Per-zoom tile selection — include/exclude each level of the pyramid */}
+              {!zoomInvalid && (
+                <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      {t('zoomLevelsTitle')}
+                      <span className="ml-2 font-mono-tabular font-normal text-slate-500">
+                        {enabledZooms.length}/{maxZoom - minZoom + 1} · {estimate ? estimate.tile_count.toLocaleString() : '—'} {t('tilesWord')}
+                      </span>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900 cursor-pointer"
+                        onClick={() =>
+                          setZoomToggles(() => {
+                            const next: Record<number, boolean> = {};
+                            for (let z = minZoom; z <= maxZoom; z++) next[z] = true;
+                            return next;
+                          })
+                        }
+                      >
+                        {t('zoomLevelsAll')}
+                      </button>
+                      <button
+                        type="button"
+                        className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 cursor-pointer"
+                        onClick={() =>
+                          setZoomToggles(() => {
+                            const next: Record<number, boolean> = {};
+                            for (let z = minZoom; z <= maxZoom; z++) next[z] = false;
+                            return next;
+                          })
+                        }
+                      >
+                        {t('zoomLevelsNone')}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Array.from({ length: maxZoom - minZoom + 1 }, (_, i) => minZoom + i).map((z) => {
+                      const on = zoomToggles[z] !== false;
+                      const cnt = estimate?.per_zoom?.find((p) => p.zoom === z)?.tile_count;
+                      return (
+                        <button
+                          key={z}
+                          type="button"
+                          title={cnt != null ? `z${z}: ${cnt.toLocaleString()} ${t('tilesWord')}` : `z${z}`}
+                          onClick={() => setZoomToggles((prev) => ({ ...prev, [z]: !(prev[z] ?? true) }))}
+                          className={`px-2 py-1 rounded-lg border text-[11px] font-mono-tabular cursor-pointer transition-colors ${
+                            on
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 font-semibold'
+                              : 'bg-slate-100/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 line-through'
+                          }`}
+                        >
+                          z{z}
+                          {cnt != null && (
+                            <span className={`ml-1 ${on ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-400'}`}>
+                              {cnt >= 1000 ? `${(cnt / 1000).toFixed(cnt >= 100000 ? 0 : 1)}k` : cnt}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {enabledZooms.length === 0 && (
+                    <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                      {lang === 'ar' ? 'اختر مستوى تكبير واحد على الأقل قبل التنزيل.' : 'Select at least one zoom level before downloading.'}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
@@ -1342,7 +1690,12 @@ export const MapLayersPage: React.FC<Props> = ({
                         north,
                         min_zoom: minZoom,
                         max_zoom: maxZoom,
-                        satellite_provider: provider.includes('satellite') || provider.includes('nasa') || provider === 'custom_xyz' ? provider : 'esri_satellite',
+                        satellite_provider:
+                          provider.includes('satellite') || provider.includes('nasa') || provider === 'google_hybrid' || provider === 'custom_xyz'
+                            ? provider
+                            : provider.startsWith('google_')
+                              ? 'google_satellite'
+                              : 'esri_satellite',
                         bathymetry_provider: 'gebco_wms',
                         terrain_provider: 'terrarium_hillshade',
                         imagery_date: imageryDate.trim(),
@@ -1586,6 +1939,117 @@ export const MapLayersPage: React.FC<Props> = ({
               </div>
             )}
 
+            {/* DEDICATED SATELLITE DOWNLOAD → fixed file 02_Satellite_Imagery.mbtiles */}
+            <div className="p-4 rounded-xl border-2 border-emerald-300 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Satellite className="w-4 h-4 text-emerald-700 dark:text-emerald-300" />
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">
+                    {t('satPackTitle')}
+                  </h4>
+                </div>
+                <Badge tone="emerald">Google · EPSG:3857 · TMS · {satPackCfg.format.toUpperCase()}</Badge>
+              </div>
+              <p className="text-xs text-emerald-800 dark:text-emerald-300">{t('satPackSub')}</p>
+
+              {/* Google layer selection: Satellite / Roads and Streets / Hybrid */}
+              <div className="space-y-1">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-900 dark:text-emerald-200">
+                  {lang === 'ar' ? 'طبقة جوجل' : 'Google layer'}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(Object.keys(SAT_PACK_LAYERS) as SatPackLayerId[]).map((id) => {
+                    const opt = SAT_PACK_LAYERS[id];
+                    const checked = satPackLayer === id;
+                    return (
+                      <label
+                        key={id}
+                        className={`px-3 py-1.5 rounded-lg border cursor-pointer flex items-center gap-2 text-xs ${
+                          checked
+                            ? 'bg-emerald-100 dark:bg-emerald-900/50 border-emerald-500 text-emerald-900 dark:text-emerald-100 font-semibold'
+                            : 'bg-white/70 dark:bg-slate-900/40 border-emerald-200 dark:border-emerald-900 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="satPackLayer"
+                          checked={checked}
+                          onChange={() => setSatPackLayer(id)}
+                          className="accent-emerald-600"
+                        />
+                        {lang === 'ar' ? opt.ar : opt.en}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="text-xs text-slate-700 dark:text-slate-200">
+                {estimate ? (
+                  <>
+                    z{minZoom} → z{maxZoom}:{' '}
+                    <strong className="font-mono-tabular">{estimate.tile_count.toLocaleString()}</strong> {t('tilesWord')} · ~{' '}
+                    <strong className="font-mono-tabular">{formatBytes(estimate.estimated_bytes)}</strong>
+                    {estimate.tile_count > 100000 && (
+                      <span className="ml-2 font-semibold text-amber-700 dark:text-amber-300">⚠ {t('satPackWarn')}</span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-slate-500">{t('satPackEstimating')}</span>
+                )}
+              </div>
+
+              {/* Tile pyramid reference (full world) */}
+              <div className="overflow-x-auto">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">{t('satPackPyramid')}</div>
+                <table className="text-[11px] font-mono-tabular">
+                  <thead>
+                    <tr className="text-slate-500 text-left">
+                      <th className="pr-6 py-0.5 font-semibold">{t('satPackZoomCol')}</th>
+                      <th className="pr-6 py-0.5 font-semibold">{t('satPackAcrossCol')}</th>
+                      <th className="py-0.5 font-semibold">{t('satPackTotalCol')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {SAT_PYRAMID_ROWS.map(([z, across, total]) => (
+                      <tr key={z} className="border-t border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
+                        <td className="pr-6 py-0.5">z{z}</td>
+                        <td className="pr-6 py-0.5">{across.toLocaleString()}</td>
+                        <td className="py-0.5">{total.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <Button
+                  variant="primary"
+                  loading={downloading}
+                  disabled={zoomInvalid || enabledZooms.length === 0}
+                  icon={<Satellite className="w-4 h-4" />}
+                  onClick={handleDedicatedSatelliteDownload}
+                >
+                  {downloading ? t('satPackBusy') : `${t('satPackBtn')} ${satPackCfg.file}`}
+                </Button>
+                <span className="text-[11px] font-mono-tabular text-slate-600 dark:text-slate-400 break-all">
+                  {t('satPackSavesTo')}: {saveDir}/{satPackCfg.file}
+                </span>
+              </div>
+              {enabledZooms.length === 0 && (
+                <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                  {t('zoomPausedNoLevels')}
+                </div>
+              )}
+              {!!estimate && !estimate.within_limit && enabledZooms.length > 0 && (
+                <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                  {lang === 'ar'
+                    ? 'تنزيل كبير — سيُطلب منك التأكيد قبل المتابعة (قد يرفض الخادم إن تجاوزت المساحة الحرة).'
+                    : 'Large download — you will be asked to confirm before proceeding (the server may reject it if it exceeds free disk).'}
+                </div>
+              )}
+            </div>
+
             {dlError && (
               <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 text-xs text-rose-700 dark:text-rose-300">
                 {dlError}
@@ -1757,7 +2221,7 @@ export const MapLayersPage: React.FC<Props> = ({
               <Button
                 variant="secondary"
                 loading={downloading}
-                disabled={zoomInvalid}
+                disabled={zoomInvalid || enabledZooms.length === 0}
                 icon={<Download className="w-4 h-4" />}
                 onClick={handleDownloadExtent}
               >
